@@ -1,0 +1,925 @@
+'\" t
+.\" nebu(1) - minimal spreadsheet for X11
+.\" MIT License, see LICENSE.
+.TH NEBU 1 2026-11-25 "nebu" "User Commands"
+.SH NAME
+nebu \- minimal spreadsheet for X11 that reads and writes CSV
+.SH SYNOPSIS
+.B nebu
+.RB [ \-f
+.IR font ]
+.RB [ \-p ]
+.RI [ file.csv " | " file.tsv " | " directory ]
+.br
+.B nebu \-h
+.SH DESCRIPTION
+.B nebu
+is a small and fast spreadsheet for the X Window System.
+It is a C port of Devine Lu Linvega's Nebu, which is written in Uxntal for
+the Varvara computer.
+Text is drawn with cairo and pango, so it is anti-aliased and scaled for
+high-DPI screens.
+.PP
+A sheet is a grid of 26 columns,
+.B A
+to
+.BR Z ,
+and 10000 rows,
+.B 0
+to
+.BR 9999 .
+Rows are numbered from zero, as in the original Nebu, so the top-left cell
+is
+.BR A0 .
+Each cell holds text, a number, or a
+.I range formula
+that combines the values of a rectangle of cells (see
+.BR FORMULAS ).
+Sheets are stored as plain comma-separated (CSV) or tab-separated (TSV)
+text files, so they can be read and written by other programs.
+.PP
+If
+.I file
+is given, it is opened.
+If it does not exist, an empty sheet with that name is shown and the file is
+created on the first save.
+If a
+.I directory
+is given, its contents are listed (see
+.BR "BROWSING DIRECTORIES" ).
+Without an argument,
+.B nebu
+opens
+.I untitled.csv
+in the current directory.
+.SH OPTIONS
+.TP
+.BI \-f " font"
+Use the pango font description
+.I font
+for all text, for example
+.B \(dqDejaVu Sans Mono 10\(dq
+or
+.BR \(dqMonospace\ 8\(dq .
+The default is
+.BR \(dqDejaVu\ Sans\ Mono\ 8\(dq .
+Point sizes are converted to pixels using the
+.B Xft.dpi
+X resource (see
+.BR ENVIRONMENT ).
+.TP
+.B \-p
+Print mode.
+Do not open a window.
+Load
+.IR file ,
+evaluate every formula, and write the resulting values to standard output.
+The output uses the same format as the input: tab-separated for
+.I .tsv
+files and comma-separated otherwise.
+It covers the smallest rectangle, starting at
+.BR A0 ,
+that contains every non-empty cell.
+Warnings, such as fields that did not fit in the grid, go to standard error.
+No display is needed, so this mode works in scripts and pipelines.
+.TP
+.B \-h
+Print a usage summary and exit.
+.SH THE WINDOW
+The window has four parts, from top to bottom:
+.TP
+.B Top bar
+The current cell (for example
+.BR C5 )
+or the selected range (for example
+.BR B1:D4 ),
+followed by the path of the open file.
+Paths below the home directory are written with
+.BR \(ti .
+A yellow
+.B *
+after the path means there are unsaved changes.
+A directory listing shows the path in violet.
+The bar ends in a thin blue line.
+.TP
+.B Column header
+The letters
+.BR A \(en Z .
+The columns of the selection are highlighted.
+Drag the border between two letters to resize a column.
+.TP
+.B Grid
+Row numbers on the left, cells on the right.
+Text is left-aligned in light grey.
+Numbers are right-aligned in white.
+Formula results are drawn in blue: numbers right-aligned, text left-aligned.
+Errors are right-aligned in red.
+Text wider than its column is cut off with an ellipsis (\(lq\&...\(rq).
+.IP
+The selection is tinted blue with a blue outline.
+The cursor cell has a white outline; this is the cell that typing goes into.
+If the cursor cell contains a formula, the range it reads is tinted yellow
+with a dashed yellow outline.
+.TP
+.B Bottom bar
+The raw content of the cursor cell, followed by a caret.
+For a formula this is the formula text, and its result is shown at the right
+as
+.BI "= " value .
+Messages such as
+.B saved 12 rows
+or warnings are shown on the right and disappear on the next key press.
+The bottom bar is also where the go to, open and save as prompts appear
+(see
+.BR PROMPTS ).
+.SH CELLS
+Each cell has one of three kinds of content.
+Which kind is decided again each time the cell is evaluated, from its text
+alone:
+.TP
+.B Empty
+The cell has no text.
+.TP
+.B Formula
+The text matches the formula syntax below.
+.TP
+.B Number
+The text is a decimal number: an optional
+.B +
+or
+.BR \- ,
+digits with an optional decimal point, and an optional exponent such as
+.B e\-3
+or
+.BR E+12 .
+At least one digit is required.
+Spaces before and after are allowed.
+Values such as
+.BR 1e6 ,
+.BR \-.5 ,
+.B 2.
+and
+.B " 42 "
+are numbers.
+.BR inf ,
+.BR nan ,
+hexadecimal values, thousands separators and decimal commas are not; they are
+treated as text.
+The decimal separator is always
+.BR . ,
+whatever the locale.
+.IP
+Numbers may also be written with Arabic-Indic digits
+.RB ( \[u0660]\[u0661]\[u0662]\[u0663]\[u0664]\[u0665]\[u0666]\[u0667]\[u0668]\[u0669] ,
+U+0660 to U+0669) or with Extended Arabic-Indic digits as used for Persian and
+Urdu
+.RB ( \[u06F0]\[u06F1]\[u06F2]\[u06F3]\[u06F4]\[u06F5]\[u06F6]\[u06F7]\[u06F8]\[u06F9] ,
+U+06F0 to U+06F9).
+These numbers may use the Arabic decimal separator
+.B \[u066B]
+(U+066B) in place of
+.BR . ,
+and the same sign and exponent as above, as in
+.B \[u0661]\[u0662]\[u066B]\[u0665]
+for 12.5.
+All digits of one number must come from the same set: a number such as
+.B 1\[u0662]3
+that mixes sets is treated as text, so typing errors are not silently taken
+as numbers.
+A number is displayed in the digits it was typed in.
+Formula results are always displayed with the digits
+.BR 0 \(en 9 ,
+except in
+.B \(dq
+concatenations, which join each cell as it is displayed.
+.TP
+.B Text
+Anything else.
+.PP
+A cell can hold text of any length.
+.SH FORMULAS
+A formula has the form
+.PP
+.RS
+.IB from : to\c
+.RI [ op ]
+.RE
+.PP
+where
+.I from
+and
+.I to
+are cell references: a column letter followed by a row number, such as
+.B B3
+or
+.BR Z9999 .
+They name the opposite corners of a rectangle.
+Lowercase letters are accepted
+.RB ( b3:d7 ),
+and the corners can be given in any order:
+.B D7:B3
+means the same as
+.BR B3:D7 .
+Leading zeros in row numbers are allowed
+.RB ( B01 ).
+Spaces before and after the formula are ignored, but no spaces are allowed
+inside it.
+A single cell is written as a one-cell range, such as
+.BR A1:A1 .
+If anything else follows the operator, the cell is treated as text.
+.PP
+The cells of the range are read row by row, left to right within each row.
+The operator
+.I op
+is a single character:
+.TP 6
+.RB (none)\ or\  +
+Sum of the numbers in the range.
+.TP
+.B \-
+The first number minus each of the following ones.
+.TP
+.B *
+Product of the numbers.
+.TP
+.B /
+The first number divided by each of the following ones.
+Dividing by zero gives
+.BR #DIV/0 .
+.TP
+.B =
+1 if all values are equal, otherwise 0.
+.TP
+.B !
+1 if every value differs from the one after it, otherwise 0.
+.TP
+.B >
+1 if the values are strictly descending, otherwise 0.
+.TP
+.B <
+1 if the values are strictly ascending, otherwise 0.
+.TP
+.B #
+The number of non-empty cells in the range, whether they hold text, numbers
+or formulas.
+.TP
+.B \(dq
+The texts of the non-empty cells joined together without separators.
+Numbers and formula results are joined in their displayed form.
+.SS Rules
+.IP \(bu 2
+.B Arithmetic
+.RB ( "+ \- * /" )
+skips empty cells and cells whose value is text.
+If the range holds no numbers, the result is 0.
+A range with a single number gives that number.
+.IP \(bu
+.B Comparisons
+.RB ( "= ! > <" )
+skip empty cells and compare each value with the next one.
+A range with fewer than two values gives 1.
+Two numbers are equal if they differ by no more than one part in 10^12, so
+.B 0.1
+plus
+.B 0.2
+equals
+.BR 0.3 .
+Two texts compare byte by byte, so
+.B apple
+is less than
+.BR banana .
+A number is always less than a text.
+.IP \(bu
+.B Formulas may use other formulas.
+A formula may read any cell on the sheet, above, below or beside itself.
+A result is used just like a typed value of the same kind.
+.IP \(bu
+.B Errors spread.
+If any cell in a range holds an error, the formula gives that error too.
+This applies to every operator, including
+.B #
+and
+.BR \(dq .
+.IP \(bu
+Every formula is evaluated again after each change.
+Each formula is evaluated once per change, so large sheets stay fast.
+.SS Errors
+.TP 10
+.B #CYCLE
+The formula depends on itself, directly (for example
+.B B2
+holds
+.BR A0:C5 ,
+a range that contains
+.BR B2 )
+or through other formulas.
+Every cell in the loop, and every cell that uses one of them, shows
+.BR #CYCLE .
+.TP
+.B #DIV/0
+Division by zero.
+.TP
+.B #NUM
+The result is too large to represent, beyond about 1.8e308.
+.TP
+.B #DEPTH
+More than 20000 formulas depend on each other in a single chain.
+.SS Number display
+Numbers are shown with up to 12 significant digits, with trailing zeros
+removed.
+Very large and very small values use exponent notation, for example
+.BR 1e+15 .
+Negative zero is shown as
+.BR 0 .
+Internally all numbers are IEEE 754 double-precision values.
+.SS Examples
+.TS
+l l l.
+\fBB1:B9\fR	sum of B1 to B9
+\fBB1:D1\-\fR	B1 \- C1 \- D1
+\fBA0:C3*\fR	product of a block 3 columns wide and 4 rows tall
+\fBC2:C2/\fR	value of C2 (a one-cell range)
+\fBB1:B9#\fR	how many of B1 to B9 are filled
+\fBA1:C1\(dq\fR	A1, B1 and C1 joined together
+\fBB1:B4<\fR	1 if B1 < B2 < B3 < B4
+\fBD5:E5=\fR	1 if D5 equals E5
+.TE
+.PP
+To divide one cell by a cell elsewhere, first copy the values next to each
+other, using one-cell formulas such as
+.BR A1:A1 ,
+and then apply
+.B /
+to that range.
+.SH EDITING
+.B nebu
+has no separate edit mode.
+Typing a character appends it to the cursor cell straight away, and the
+sheet is recalculated as you type.
+To replace a cell's content, press
+.B Delete
+first.
+.PP
+Input goes through the X input method, so dead keys, the Compose key and
+non-Latin scripts work; text is stored as UTF-8.
+Invalid UTF-8 read from a file is kept unchanged, and only drawn with
+replacement characters.
+.SS Selection
+The selection is a rectangle between an
+.I anchor
+and the
+.IR cursor .
+Plain movement keys move both, so a single cell is selected.
+With
+.B Shift
+they move only the cursor, which extends the selection.
+Typing always goes into the cursor cell.
+.SH KEYS
+.SS Moving
+.TP 22
+.B Arrow keys
+Move by one cell.
+.TP
+.B Shift+Arrow keys
+Extend the selection.
+.TP
+.B Ctrl+Arrow keys
+Jump to the edge of the data.
+If the cursor cell and the next cell in that direction are both filled, jump
+to the last filled cell of that block.
+Otherwise jump to the next filled cell, or to the edge of the sheet if there
+is none.
+With
+.BR Shift ,
+the selection is extended instead.
+.TP
+.B Page Up, Page Down
+Move up or down by one screen.
+.TP
+.B Home, End
+Go to column
+.B A
+or column
+.B Z
+of the current row.
+.TP
+.B Ctrl+Home
+Go to
+.BR A0 .
+.TP
+.B Ctrl+End
+Go to the bottom-right corner of the used area.
+.TP
+.B Ctrl+G
+Go to a cell or range (see
+.BR PROMPTS ).
+.TP
+.B Enter
+Move down.
+.TP
+.B Tab, Shift+Tab
+Move right, left.
+.TP
+.B Escape
+Shrink the selection to the cursor cell.
+.TP
+.B Ctrl+A
+Select the whole sheet; the cursor goes to
+.BR A0 .
+.SS Changing cells
+.TP 22
+.I characters
+Append to the cursor cell.
+.TP
+.B Backspace
+Delete the last character of the cursor cell.
+If more than one cell is selected, clear the selection instead.
+.TP
+.B Delete
+Clear every selected cell.
+.TP
+.B Shift+Enter
+Write a formula for the rest of the selection into the cursor cell.
+If the selection spans several rows, the cursor's row is left out.
+If it is a single row, the cursor's column is left out.
+For example, select
+.B B1:B5
+from top to bottom, so the cursor ends on
+.BR B5 ,
+and press
+.BR Shift+Enter :
+.B B5
+becomes
+.BR B1:B4 ,
+the sum of the cells above it.
+This works the same way to the left and right.
+Add an operator by typing it straight afterwards.
+.SS Clipboard
+.TP 22
+.B Ctrl+C
+Copy the selection to the X CLIPBOARD as tab-separated text, with formulas as
+written.
+Empty rows and columns past the used area are not copied.
+.TP
+.B Ctrl+Shift+C
+Copy the evaluated values instead of the formulas.
+.TP
+.B Ctrl+X
+Copy the selection, then clear it.
+.TP
+.B Ctrl+V
+Paste the CLIPBOARD at the top-left cell of the selection.
+The text is split into cells at tabs and newlines, with the same quoting
+rules as
+.B TSV
+files, so tables copied from other spreadsheets keep their layout.
+Empty fields clear the cells they land on.
+Afterwards the pasted area is selected.
+Fields that do not fit in the grid are dropped, and a message says how many.
+.SS Files
+.TP 22
+.B Ctrl+S
+Save to the current file.
+.TP
+.B Ctrl+Shift+S
+Save as: ask for a new path, save there, and continue working on the new
+file.
+.TP
+.B Ctrl+O
+Open: ask for a file or directory path.
+.TP
+.B Ctrl+R
+Reload the current file from disk, discarding changes.
+.TP
+.B Ctrl+N
+Start a new empty sheet in the directory of the current file.
+It is named
+.IR untitled.csv ,
+or
+.IR untitled\-1.csv ,
+.IR untitled\-2.csv ,
+and so on if that name is taken, so saving never overwrites an existing file.
+.TP
+.B Ctrl+Enter
+Open the file or directory named by the value of the cursor cell.
+.TP
+.B Ctrl+Shift+Enter
+Insert the file named by the cursor cell into the sheet at the cursor,
+overwriting the cells it covers.
+.TP
+.B Ctrl+/
+List the directory that holds the current file, or the parent directory if a
+directory is shown.
+On keyboards where
+.B /
+needs
+.BR Shift ,
+press
+.B Ctrl+Shift
+and that key.
+The
+.B /
+key on the keypad also works.
+.TP
+.B Ctrl+Q
+Quit.
+.SH MOUSE
+.TP 22
+.B Left click
+Select a cell.
+.TP
+.B Left drag
+Select a range.
+Dragging past the top or bottom edge scrolls the sheet.
+.TP
+.B Shift+Left click
+Extend the selection to the clicked cell.
+.TP
+.B Left click on a header
+Clicking a column letter selects the whole column.
+Clicking a row number selects the whole row.
+Drag along the header to select several.
+Clicking the empty top-left corner selects the whole sheet.
+.TP
+.B Left drag on a column border
+In the column header, the pointer turns into a double arrow near a border;
+drag to resize the column.
+Column widths are not saved.
+.TP
+.B Right click
+Write a formula for the current selection into the clicked cell, for example
+.B B1:D4
+after selecting
+.BR B1:D4 .
+The cursor moves to that cell.
+Clicking inside the selection is refused, because the formula would
+reference itself.
+.TP
+.B Wheel
+Scroll three rows.
+.TP
+.B Shift+Wheel, horizontal wheel
+Scroll one column.
+.SH PROMPTS
+.BR Ctrl+G ,
+.B Ctrl+O
+and
+.B Ctrl+Shift+S
+open a one-line prompt in the bottom bar, labelled
+.BR "go to" ,
+.B open
+or
+.BR "save as" .
+.TP 14
+.B Enter
+Accept.
+.TP
+.B Escape
+Cancel.
+.TP
+.B Backspace
+Delete the last character.
+.TP
+.B Ctrl+U
+Clear the line.
+.TP
+.B Tab
+Complete the file name, in the open and save as prompts only.
+The name is completed as far as all matches agree.
+A directory that is the only match gets a trailing
+.BR / .
+If several files match, they are listed on the right.
+Hidden files are offered only if you have typed the leading dot.
+.SS Go to
+Accepts
+.TP 14
+.B B500
+a cell;
+.TP
+.B C10:D20
+a range, which is selected with the cursor on its top-left cell;
+.TP
+.B 4000
+a row number, keeping the current column;
+.TP
+.B F
+a column letter, keeping the current row.
+.PP
+Letters may be lowercase.
+.SS Open
+The prompt starts with the current directory.
+A path may be absolute, start with
+.B \(ti/
+for the home directory, or be relative to the directory of the current file.
+Opening a directory shows its listing.
+A path that does not exist gives an empty sheet with that name.
+.SS Save as
+The prompt starts with the current file's path, so often you only need to
+change the name.
+If the target file exists and is not the current file, a warning appears, and
+pressing
+.B Enter
+a second time overwrites it.
+Choosing a directory as the target is refused.
+If the save fails, the sheet stays attached to the old path.
+.SH UNSAVED CHANGES
+If the sheet has unsaved changes, actions that would throw them away do not
+run on the first try.
+These are quitting
+.RB ( Ctrl+Q
+or closing the window),
+.BR Ctrl+N ,
+.BR Ctrl+R ,
+.BR Ctrl+Enter ,
+.B Ctrl+/
+and accepting the
+.B open
+prompt.
+Instead, a yellow warning appears in the bottom bar, and repeating the same
+action straight away goes ahead.
+In the prompt, that means pressing
+.B Enter
+again.
+Any other key cancels it.
+.SH BROWSING DIRECTORIES
+When a directory is opened, its entries are listed as a sheet.
+.B A0
+holds
+.BR ../ ,
+the parent directory.
+Below it come the subdirectories, shown in violet with a trailing
+.BR / ,
+and then the files, each sorted by name.
+Column
+.B B
+holds each file's size in bytes, so the sizes can be added up with a formula.
+.PP
+Move to an entry and press
+.B Ctrl+Enter
+to open it.
+.B Ctrl+S
+refuses to save a listing back to the directory, but
+.B Ctrl+Shift+S
+can save it as a CSV file.
+.PP
+.B Ctrl+Enter
+uses the
+.I value
+of the cursor cell as the path.
+The cell can be typed text or a formula that builds the name, for example
+.B A1:C1\(dq
+joining
+.BR data/ ,
+.B march
+and
+.BR .csv .
+Relative names are resolved against the directory of the current file.
+Surrounding spaces are ignored.
+.SH FILE FORMAT
+The separator is chosen from the file name: tab for names ending in
+.I .tsv
+(in any case), comma for everything else.
+.SS Reading
+.IP \(bu 2
+Each line is a row; each field is a cell, starting at
+.BR A0 .
+.IP \(bu
+A field that starts with
+.B \(dq
+is quoted, as described in RFC 4180.
+It ends at the next lone
+.BR \(dq ,
+and a doubled
+.B \(dq\(dq
+inside it stands for one
+.BR \(dq .
+Quoted fields may contain separators and line breaks.
+.IP \(bu
+A
+.B \(dq
+anywhere else in a field is an ordinary character.
+That is why the concatenation operator, as in
+.BR A1:C1\(dq ,
+needs no quoting.
+.IP \(bu
+Windows (CRLF) line endings and a leading UTF-8 byte order mark are
+accepted.
+.IP \(bu
+A file that cannot be read completely, because of an I/O error, is not
+loaded at all, so a partial sheet can never be saved over it.
+.IP \(bu
+Fields beyond column
+.B Z
+or row
+.B 9999
+are dropped, with a message giving their number.
+.SS Writing
+.IP \(bu 2
+The file covers the smallest rectangle, starting at
+.BR A0 ,
+that contains every non-empty cell.
+Shorter rows are padded with empty fields, so every line has the same number
+of fields, as in the original Nebu.
+.IP \(bu
+Formulas are saved as written, not as their values (use
+.B nebu \-p
+for values).
+.IP \(bu
+A field is quoted only if it contains the separator, a line break, or begins
+with
+.BR \(dq .
+Other fields are written as they are.
+.IP \(bu
+A field that begins with a Unicode byte order mark is also quoted, so that
+it is not mistaken for the file's own byte order mark.
+.IP \(bu
+Lines end with a single newline.
+.IP \(bu
+Saving is atomic.
+The sheet is first written to a temporary file named
+.IB file .XXXXXX
+in the same directory, which then replaces the target.
+The data is flushed to disk before the replacement.
+An interrupted or failed save, for example on a full disk, therefore never
+leaves a half-written file: the old file stays as it was, and the error is
+shown in the bottom bar.
+The target's permission bits are kept.
+A new file is created with mode 0666 minus the umask.
+.SH ENVIRONMENT
+.TP
+.B DISPLAY
+The X display to open.
+It is not needed with
+.BR \-p .
+.TP
+.B HOME
+Used to expand
+.B \(ti
+in paths, and to shorten displayed paths.
+.TP
+.BR LANG ", " LC_ALL ", " LC_CTYPE
+Select the input method's locale, for keyboard input.
+Numbers are always read and written with
+.B .
+as the decimal separator.
+.SH X RESOURCES
+.TP
+.B Xft.dpi
+The screen resolution used to scale the font and all other sizes.
+The default is 96.
+For example, with
+.B Xft.dpi: 192
+everything is drawn twice as large.
+.PP
+The window has the class
+.BR Nebu ,
+with instance
+.BR nebu ,
+for window manager rules.
+Its title is
+.BI "nebu \- " path ,
+followed by
+.B *
+when there are unsaved changes.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal exit, or print mode succeeded.
+.TP
+.B 1
+The display could not be opened, or
+.B \-p
+was given a directory.
+.TP
+.B 2
+Invalid command-line usage, or
+.BR \-h .
+.SH EXAMPLES
+Open a sheet:
+.PP
+.RS
+.B nebu budget.csv
+.RE
+.PP
+Print the evaluated values of a sheet as an aligned table:
+.PP
+.RS
+.B nebu \-p budget.csv | column \-t \-s,
+.RE
+.PP
+Get the value of cell
+.B D6
+in a script (row 6 is line 7, column D is field 4):
+.PP
+.RS
+.B nebu \-p budget.csv | sed \-n 7p | cut \-d, \-f4
+.RE
+.PP
+Browse your home directory with a larger font:
+.PP
+.RS
+.B nebu \-f \(dqDejaVu Sans Mono 11\(dq \(ti
+.RE
+.PP
+A small sheet, as saved on disk:
+.PP
+.RS
+.nf
+item,qty,price,total
+coffee,2,4.5,B1:C1*
+bagel,3,2.25,B2:C2*
+sum,B1:B2,,D1:D2
+.fi
+.RE
+.PP
+When opened,
+.B D1
+shows 9,
+.B D2
+shows 6.75,
+.B B3
+shows 5 and
+.B D3
+shows 15.75.
+.SH DIFFERENCES FROM NEBU
+Compared with the original Uxntal program:
+.IP \(bu 2
+Numbers are double-precision floating point instead of fixed point with
+three decimals.
+.IP \(bu
+Circular references are detected and shown as
+.BR #CYCLE .
+In the original they recursed until the program crashed.
+.IP \(bu
+All rows are saved.
+The original saved only the first 64 of its 128 rows.
+.IP \(bu
+CSV fields are quoted when needed, and lines with too many fields no longer
+overwrite other cells.
+.IP \(bu
+Cells have no length limit (the original limit was 31 bytes).
+.IP \(bu
+Empty cells are skipped in arithmetic, not counted as zero.
+.IP \(bu
+Comparisons are checked between neighbouring values.
+The original compared the 0 or 1 from one pair with the next value.
+.IP \(bu
+.B #
+counts non-empty cells instead of non-zero values.
+.IP \(bu
+Lowercase references and reversed ranges are accepted.
+.IP \(bu
+Numbers may be written with Arabic-Indic and Extended Arabic-Indic digits.
+.IP \(bu
+Right-to-left text such as Arabic or Hebrew is shaped and ordered by pango.
+Cells that start with right-to-left text are right-aligned.
+.IP \(bu
+The grid is 26 columns by 10000 rows instead of 8 by 128.
+.IP \(bu
+The X CLIPBOARD replaces the
+.I .snarf
+file.
+.IP \(bu
+Unsaved changes are protected.
+There are also go to, jump, open and save as prompts.
+.SH LIMITS
+.IP \(bu 2
+Columns
+.BR A \(en Z ;
+there are no two-letter columns.
+.IP \(bu
+Rows
+.BR 0 \(en 9999 .
+.IP \(bu
+A chain of formulas that depend on each other can be at most 20000 long.
+.IP \(bu
+There is no undo.
+To get back to the last saved state, use
+.B Ctrl+R
+and press it twice.
+.IP \(bu
+Column widths and the cursor position are not stored in the file.
+.IP \(bu
+Pasting is limited to what other programs hand over in one piece, usually
+about 256 kB; larger clipboard contents give the message
+.BR "clipboard is too large to paste" .
+.SH FILES
+.TP
+.I untitled.csv
+The default file name when none is given.
+.SH SEE ALSO
+.BR column (1),
+.BR X (7),
+.BR xrdb (1)
+.PP
+RFC 4180, Common Format and MIME Type for Comma-Separated Values (CSV) Files.
+.PP
+The original Nebu:
+.UR https://git.sr.ht/\(tirabbits/nebu
+git.sr.ht/\(tirabbits/nebu
+.UE
+.SH AUTHORS
+The original Nebu, its design and its formula language are by Devine Lu
+Linvega.
+This program is a port of it to C, X11, cairo and pango.
+It is released under the MIT license.

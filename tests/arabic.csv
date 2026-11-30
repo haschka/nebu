@@ -1,0 +1,11 @@
+arabic-indic,١٢,٣٠,B0:C0,sum 12+30
+decimal sep,١٢٫٥,٢,B1:C1*,12.5*2
+negative,-٧,١٠,B2:C2,-7+10
+persian,۱۲,۸,B3:C3-,12-8
+mixed scripts,1٢3,5,B4:C4,1٢3 is text: 5
+western,7,٧,B5:C5=,7 equals ٧
+compare,٣,١١,B6:C6<,3 < 11 numerically
+concat,٤٢,abc,B7:C7",typed digits kept
+padded, ٩ ,,B8:B8,spaces allowed
+exponent,١e٣,,B9:B9,1e3
+count,٠,۰,B10:C10#,zeros count as filled

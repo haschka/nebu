@@ -1,0 +1,30 @@
+,a,b,c,result,what it does
+numbers,10,4,2,B1:D1,sum (no op = +)
+,10,4,2,B2:D2-,10-4-2
+,10,4,2,B3:D3*,10*4*2
+,10,4,2,B4:D4/,10/4/2
+,1.5,2.25,-3,B5:D5,decimals and negatives
+,0.1,0.2,,B6:C6,floating point: 0.3
+,1e6,2.5e-3,,B7:C7*,scientific notation
+compare,3,3,3,B8:D8=,all equal?
+,1,2,3,B9:D9<,strictly ascending?
+,3,2,1,B10:D10>,strictly descending?
+,1,2,1,B11:D11!,each differs from next?
+,apple,banana,,B12:C12<,text compares too
+count,x,,7,B13:D13#,non-empty cells
+text,hello, ,world,B14:D14",concatenate
+,total: ,E1:E1,,B15:C15",mix text and results
+mixed,5,foo,3,B16:D16,text is skipped: 8
+,5,,3,B17:D17*,empty is skipped: 15
+grid,1,2,3,,
+,4,5,6,,
+,7,8,9,B18:D20,2D range: 45
+,,,,B18:D18*,row product: 6
+chains,E1:E1,B22:B22*,,,formula of formula
+,E18:E20,,,B23:B23,sums of sums
+errors,1,0,,B24:C24/,division by zero
+,,,,E25:E25,self reference
+,E26:E26,,,B26:B26,cycle (B26 <-> E26)
+,,,,E26:E26,errors propagate
+lower,b1:d1,,,,lowercase refs work
+reversed,D1:B1,,,,reversed ranges work

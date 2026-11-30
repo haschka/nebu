@@ -1,0 +1,37 @@
+# autotools
+/aclocal.m4
+/autom4te.cache/
+/build-aux/
+/config.h
+/config.h.in
+/config.h.in~
+/config.log
+/config.status
+/configure
+/configure~
+/stamp-h1
+Makefile
+Makefile.in
+.deps/
+.dirstamp
+
+# build products
+*.o
+*.a
+*.tar.gz
+*.tar.xz
+*.tar.bz2
+*.log
+*.trs
+/test-suite.log
+
+# editors / tooling
+*~
+*.swp
+.cache/
+compile_commands.json
+compile_flags.txt
+
+# project
+/nebu
+/untitled.csv

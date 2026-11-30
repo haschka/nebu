@@ -1,0 +1,29 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        configure: [""]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake pkg-config \
+            libx11-dev libcairo2-dev libpango1.0-dev
+      - name: Bootstrap
+        run: ./autogen.sh
+      - name: Configure
+        run: ./configure ${{ matrix.configure }}
+      - name: Build
+        run: make -j$(nproc)
+      - name: Distcheck
+        run: make -j$(nproc) distcheck DISTCHECK_CONFIGURE_FLAGS="${{ matrix.configure }}"

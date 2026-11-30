@@ -1,0 +1,11 @@
+arabic-indic,١٢,٣٠,42,sum 12+30
+decimal sep,١٢٫٥,٢,25,12.5*2
+negative,-٧,١٠,3,-7+10
+persian,۱۲,۸,4,12-8
+mixed scripts,1٢3,5,5,1٢3 is text: 5
+western,7,٧,1,7 equals ٧
+compare,٣,١١,1,3 < 11 numerically
+concat,٤٢,abc,٤٢abc,typed digits kept
+padded,٩,,9,spaces allowed
+exponent,١٠٠٠,,1000,1000
+count,٠,۰,2,zeros count as filled
