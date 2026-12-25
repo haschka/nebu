@@ -18,11 +18,14 @@
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
+#include <poll.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <X11/Xatom.h>
@@ -46,6 +49,7 @@ typedef struct { double r, g, b, a; } Color;
 #define RGB(h) { ((h) >> 16 & 0xff) / 255.0, ((h) >> 8 & 0xff) / 255.0, ((h) & 0xff) / 255.0, 1 }
 #define RGBA(h, al) { ((h) >> 16 & 0xff) / 255.0, ((h) >> 8 & 0xff) / 255.0, ((h) & 0xff) / 255.0, al }
 
+/* the palette of nebu, pinsel, veda, xfiles, netglobe and ~/.Xresources (INTERFACE.md) */
 static const Color
 	c_bg       = RGB(0x000000),
 	c_fg       = RGB(0xffffff),
@@ -56,11 +60,15 @@ static const Color
 	c_hdr_sel  = RGB(0x0f2a38),
 	c_accent   = RGB(0x66ccff),
 	c_sel_fill = RGBA(0x66ccff, 0.16),
-	c_ref      = RGB(0xffff66),
+	c_region   = RGB(0x245a75),
+	c_warn     = RGB(0xffff66),
 	c_ref_fill = RGBA(0xffff66, 0.08),
 	c_error    = RGB(0xff6666),
 	c_ok       = RGB(0x66ff66),
-	c_dir      = RGB(0xcc66ff);
+	c_magenta  = RGB(0xcc66ff);
+
+#define c_ref c_warn    /* the range a formula reads    */
+#define c_dir c_magenta /* directories in a listing     */
 
 /* ------------------------------------------------------------------- model */
 
@@ -106,19 +114,45 @@ xstrdup(const char *s)
 	return memcpy(xmalloc(n), s, n);
 }
 
+/* undo: every change of a cell is logged with what the cell held before; the changes of
+ * one command (or of one stretch of typing in a cell) share a group and are undone together */
+typedef struct { int x, y; char *old; unsigned grp; } Change;
+typedef struct { Change *v; size_t n, cap; } Log;
+static Log undo_log, redo_log;
+static unsigned undo_grp = 1;
+static int undo_off;           /* loading a file is not a change */
+static Log *undo_into = &undo_log;
+
+static void
+log_push(Log *l, int x, int y, const char *old, unsigned grp)
+{
+	if(l->n == l->cap) l->v = xrealloc(l->v, (l->cap = l->cap * 2 + 256) * sizeof *l->v);
+	l->v[l->n].x = x, l->v[l->n].y = y, l->v[l->n].grp = grp;
+	l->v[l->n++].old = old ? xstrdup(old) : NULL;
+}
+
+static void
+log_clear(Log *l)
+{
+	while(l->n) free(l->v[--l->n].old);
+}
+
 static void
 set_cell(int x, int y, const char *s)
 {
 	if(x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
 	if(!s || !*s) {
 		if(!cells[y][x]) return;
+		if(!undo_off) log_push(undo_into, x, y, cells[y][x], undo_grp);
 		free(cells[y][x]);
 		cells[y][x] = NULL;
 	} else {
 		if(cells[y][x] && !strcmp(cells[y][x], s)) return;
+		if(!undo_off) log_push(undo_into, x, y, cells[y][x], undo_grp);
 		free(cells[y][x]);
 		cells[y][x] = xstrdup(s);
 	}
+	if(!undo_off && undo_into == &undo_log) log_clear(&redo_log); /* a new change forgets the redo */
 	gen++;
 	dirty = 1;
 }
@@ -131,6 +165,8 @@ clear_all(void)
 			free(cells[y][x]);
 			cells[y][x] = NULL;
 		}
+	log_clear(&undo_log);
+	log_clear(&redo_log);
 	gen++;
 }
 
@@ -513,6 +549,7 @@ slurp(const char *name, size_t *len)
 	return buf;
 }
 
+
 /* ---------------------------------------------------------------- ui state */
 
 static Display *dpy;
@@ -523,29 +560,45 @@ static PangoContext *pctx;
 static PangoLayout *layout;
 static XIC xic;
 static Cursor cur_arrow, cur_resize;
-static Atom a_clipboard, a_utf8, a_targets, a_text, a_prop, a_wm_delete, a_net_name;
+static Atom a_clipboard, a_utf8, a_targets, a_text, a_prop, a_wm_delete, a_net_name, a_net_icon;
 
-static double dpi = 96, line_h, char_w, pad, row_h, bar_h, rowhdr_w;
+static double dpi = 96, ui_scale = 1, line_h, char_w, pad, row_h, bar_h, rowhdr_w, lw = 1;
 static double col_w[COLS];
+static double col_u[COLS];  /* a column's width in digit widths, unrounded: text scale keeps it */
 static const char *font_name = DEFAULT_FONT;
+static int focused;            /* the window has the keyboard: the top bar is drawn in the accent */
 
 static int cx, cy, ax_, ay_;   /* cursor and anchor */
+static int mark_on;            /* C-SPC: motion extends the selection */
+static int shift_sel;          /* the key was S-<key>, translated to <key>: motion extends */
 static int scroll_x, scroll_y;
 static int dragging, resizing = -1;
 static double resize_x0, resize_w0;
 static char message[512];
-static const Color *message_color = &c_ref;
+static const Color *message_color = &c_dim;
+static double message_time;
 static int confirm, confirmed; /* pending destructive action, see guard() */
+static char this_keys[96];     /* the keys of the command that runs */
 static char *clip;             /* our CLIPBOARD contents */
-static int prompt;             /* 0, 'g' go to, 'o' open, 's' save as */
-static int prompt_confirm;     /* enter was pressed once on a risky target */
-static char pbuf[PATH_MAX];
+static int paste_into;         /* a pasted clipboard goes into: 0 the grid, 1 the text being edited */
 static int running = 1;
+static int help_open;
+static double help_scroll;
+static char pending[64];       /* a prefix key typed: C-x, C-c, C-h, M-g */
+static int describing;         /* C-h k: the next key is described, not run */
 
 #define SX (cx < ax_ ? cx : ax_)
 #define EX (cx < ax_ ? ax_ : cx)
 #define SY (cy < ay_ ? cy : ay_)
 #define EY (cy < ay_ ? ay_ : cy)
+
+static double
+now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
 
 static void
 msg(const Color *c, const char *fmt, ...)
@@ -555,6 +608,7 @@ msg(const Color *c, const char *fmt, ...)
 	vsnprintf(message, sizeof message, fmt, ap);
 	va_end(ap);
 	message_color = c;
+	message_time = now();
 }
 
 /* replace $HOME by ~ */
@@ -659,8 +713,10 @@ load(const char *p)
 	int w, h;
 	absolutize(p, path);
 	clear_all();
+	undo_off = 1;
 	is_dir = !stat(path, &st) && S_ISDIR(st.st_mode);
 	cx = cy = ax_ = ay_ = scroll_x = scroll_y = 0;
+	mark_on = 0;
 	message[0] = 0;
 	if(is_dir)
 		load_dir();
@@ -672,6 +728,7 @@ load(const char *p)
 		msg(&c_error, "cannot read %s: %s", pretty_path(), strerror(errno));
 	else
 		msg(&c_dim, "new file");
+	undo_off = 0;
 	dirty = 0;
 	update_title();
 }
@@ -683,13 +740,14 @@ save(void)
 	int w, h, fd;
 	FILE *f;
 	struct stat st;
-	if(is_dir) { msg(&c_error, "this is a directory listing, use Ctrl+Shift+S to save it as a file"); return 0; }
+	if(is_dir) { msg(&c_error, "this is a directory listing - C-x C-w saves it as a file"); return 0; }
 	snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
 	if((fd = mkstemp(tmp)) < 0 || !(f = fdopen(fd, "w"))) {
 		msg(&c_error, "cannot save: %s", strerror(errno));
 		if(fd >= 0) close(fd), unlink(tmp);
 		return 0;
 	}
+	h = 0;
 	if(used_bounds(&w, &h)) write_grid(f, 0, 0, w - 1, h - 1, sep_for(path), 0);
 	if(fflush(f) || ferror(f) || fsync(fd)) { /* e.g. disk full: keep the old file */
 		msg(&c_error, "cannot save: %s", strerror(errno ? errno : EIO));
@@ -710,13 +768,14 @@ save(void)
 	return 1;
 }
 
-/* unsaved changes: destructive actions must be requested twice */
+/* unsaved changes: destructive actions must be requested twice in a row */
 static int
 guard(int action)
 {
 	if(!dirty || confirmed == action) return 1;
 	confirm = action;
-	msg(&c_ref, "unsaved changes - repeat to discard them");
+	if(action == 'q') msg(&c_warn, "modified - %s again quits", *this_keys ? this_keys : "C-x C-c");
+	else msg(&c_warn, "modified - %s again discards the changes", *this_keys ? this_keys : "the same key");
 	return 0;
 }
 
@@ -739,7 +798,7 @@ target_of_cursor(char *out)
 	e = name + strlen(name);
 	while(e > name && e[-1] == ' ') e--;
 	name[e - name] = 0;
-	if(k == V_ERR || !*name) { msg(&c_error, "cell holds no file name"); return 0; }
+	if(k == V_ERR || !*name) { msg(&c_error, "the cell holds no file name"); return 0; }
 	if(name[0] == '/' || name[0] == '~')
 		snprintf(out, PATH_MAX, "%s", name);
 	else {
@@ -797,8 +856,9 @@ new_sheet(void)
 		snprintf(p, sizeof p, "%s/untitled-%d.csv", strcmp(dir, "/") ? dir : "", i);
 	clear_all();
 	snprintf(path, sizeof path, "%s", p);
-	is_dir = dirty = 0;
+	is_dir = dirty = mark_on = 0;
 	cx = cy = ax_ = ay_ = scroll_x = scroll_y = 0;
+	msg(&c_dim, "new sheet %s", pretty_path());
 	update_title();
 }
 
@@ -818,7 +878,129 @@ select_all(void)
 	scroll_x = scroll_y = 0;
 }
 
+/* ------------------------------------------------------------- text editing
+ *
+ * The text of the cursor cell while it is being edited, and the minibuffer, are both a Text:
+ * the emacs keys for text (C-f, M-b, C-k, C-y ...) work on whichever of the two is active. */
+
+typedef struct { char *s; size_t n, cap, caret, mark; int mark_on; } Text;
+
+static Text ed;                /* the cell being edited, see begin_edit() */
+static int editing;
+static Text mb;                /* the minibuffer */
+
+static void
+t_reserve(Text *t, size_t n)
+{
+	if(n + 1 > t->cap) t->s = xrealloc(t->s, t->cap = n + 64);
+}
+
+static void
+t_set(Text *t, const char *s)
+{
+	size_t n = strlen(s);
+	t_reserve(t, n);
+	memcpy(t->s, s, n + 1);
+	t->n = t->caret = n;
+	t->mark = 0, t->mark_on = 0;
+}
+
+static void
+t_insert(Text *t, const char *s, size_t n)
+{
+	t_reserve(t, t->n + n);
+	memmove(t->s + t->caret + n, t->s + t->caret, t->n - t->caret + 1);
+	memcpy(t->s + t->caret, s, n);
+	if(t->mark >= t->caret) t->mark += n;
+	t->n += n, t->caret += n;
+}
+
+static void
+t_delete(Text *t, size_t a, size_t b)
+{
+	if(a > b) { size_t x = a; a = b; b = x; }
+	if(b > t->n) b = t->n;
+	memmove(t->s + a, t->s + b, t->n - b + 1);
+	t->n -= b - a;
+	if(t->caret >= b) t->caret -= b - a; else if(t->caret > a) t->caret = a;
+	if(t->mark >= b) t->mark -= b - a; else if(t->mark > a) t->mark = a;
+}
+
+static size_t
+u_next(const Text *t, size_t i)
+{
+	if(i >= t->n) return t->n;
+	for(i++; i < t->n && (t->s[i] & 0xc0) == 0x80; i++);
+	return i;
+}
+
+static size_t
+u_prev(const Text *t, size_t i)
+{
+	if(!i) return 0;
+	for(i--; i && (t->s[i] & 0xc0) == 0x80; i--);
+	return i;
+}
+
+static int
+is_word(const Text *t, size_t i)
+{
+	unsigned char c = (unsigned char)t->s[i];
+	return c >= 0x80 || isalnum(c);
+}
+
+static size_t
+word_end(const Text *t, size_t i)
+{
+	while(i < t->n && !is_word(t, i)) i = u_next(t, i);
+	while(i < t->n && is_word(t, i)) i = u_next(t, i);
+	return i;
+}
+
+static size_t
+word_start(const Text *t, size_t i)
+{
+	while(i && !is_word(t, u_prev(t, i))) i = u_prev(t, i);
+	while(i && is_word(t, u_prev(t, i))) i = u_prev(t, i);
+	return i;
+}
+
+static void mini_changed(void);
+
+/* the text a text key works on, or NULL in the grid */
+static Text *
+text_target(void);
+
+/* after a change of t: the cell takes the new text, the minibuffer recomputes its candidates */
+static void
+text_changed(Text *t)
+{
+	if(t == &ed) {
+		set_cell(cx, cy, ed.s);
+		update_title();
+	} else
+		mini_changed();
+}
+
+/* typing or a text key in the grid starts editing the cursor cell, with the caret at its end */
+static void
+begin_edit(void)
+{
+	if(editing) return;
+	editing = 1;
+	t_set(&ed, cells[cy][cx] ? cells[cy][cx] : "");
+	undo_grp++;
+	ax_ = cx, ay_ = cy;
+	mark_on = 0;
+}
+
 /* --------------------------------------------------------------- clipboard */
+
+static void
+own_clip(void)
+{
+	XSetSelectionOwner(dpy, a_clipboard, win, CurrentTime);
+}
 
 static void
 paste_text(const char *s, size_t len)
@@ -827,13 +1009,30 @@ paste_text(const char *s, size_t len)
 	int x0 = SX, y0 = SY;
 	/* clipboard data is tab separated (what other spreadsheets produce) */
 	while(len && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
-	if(!len) { msg(&c_dim, "clipboard is empty"); return; }
+	if(!len) { msg(&c_dim, "the clipboard is empty"); return; }
 	dropped = read_grid(s, len, x0, y0, '\t', &w, &h);
 	cx = x0, cy = y0;
 	ax_ = x0 + w - 1 < COLS ? x0 + w - 1 : COLS - 1;
 	ay_ = y0 + h - 1 < ROWS ? y0 + h - 1 : ROWS - 1;
 	if(dropped) msg(&c_error, "%d fields did not fit and were dropped", dropped);
 	update_title();
+}
+
+/* clipboard text into the text being edited: one line, tabs and line ends become spaces */
+static void
+paste_into_text(const char *s, size_t len)
+{
+	Text *t = text_target();
+	char *one;
+	if(!t) return;
+	while(len && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
+	one = xmalloc(len + 1);
+	for(size_t i = 0; i < len; i++) one[i] = s[i] == '\t' || s[i] == '\n' || s[i] == '\r' ? ' ' : s[i];
+	if(t->mark_on) { t_delete(t, t->mark, t->caret); t->mark_on = 0; }
+	t->mark = t->caret;
+	t_insert(t, one, len);
+	free(one);
+	text_changed(t);
 }
 
 static void
@@ -850,8 +1049,19 @@ copy(int values)
 	f = open_memstream(&clip, &len);
 	write_grid(f, SX, SY, x1, y1, '\t', values);
 	fclose(f);
-	XSetSelectionOwner(dpy, a_clipboard, win, CurrentTime);
+	own_clip();
 	msg(&c_ok, "copied %dx%d cells%s", x1 - SX + 1, y1 - SY + 1, values ? " as values" : "");
+}
+
+/* text that was killed in a cell or the minibuffer goes to the clipboard as well */
+static void
+copy_text(const char *s, size_t n)
+{
+	free(clip);
+	clip = xmalloc(n + 1);
+	memcpy(clip, s, n);
+	clip[n] = 0;
+	own_clip();
 }
 
 static void
@@ -864,12 +1074,15 @@ clear_selection(void)
 }
 
 static void
-request_paste(void)
+request_paste(int into_text)
 {
-	if(XGetSelectionOwner(dpy, a_clipboard) == win && clip)
-		paste_text(clip, strlen(clip));
-	else
+	if(XGetSelectionOwner(dpy, a_clipboard) == win && clip) {
+		if(into_text) paste_into_text(clip, strlen(clip));
+		else paste_text(clip, strlen(clip));
+	} else {
+		paste_into = into_text;
 		XConvertSelection(dpy, a_clipboard, a_utf8, a_prop, win, CurrentTime);
+	}
 }
 
 static void
@@ -879,11 +1092,13 @@ on_selection_notify(XSelectionEvent *e)
 	int format;
 	unsigned long n, after;
 	unsigned char *data = NULL;
-	if(e->property == None) { msg(&c_dim, "clipboard is empty"); return; }
+	if(e->property == None) { msg(&c_dim, "the clipboard is empty"); return; }
 	if(XGetWindowProperty(dpy, win, e->property, 0, 0x1000000, True, AnyPropertyType,
 		   &type, &format, &n, &after, &data) == Success && data) {
 		if(type == XInternAtom(dpy, "INCR", False))
-			msg(&c_error, "clipboard is too large to paste");
+			msg(&c_error, "the clipboard is too large to paste");
+		else if(format == 8 && paste_into)
+			paste_into_text((char *)data, n);
 		else if(format == 8)
 			paste_text((char *)data, n);
 		XFree(data);
@@ -910,6 +1125,15 @@ on_selection_request(XSelectionRequestEvent *e)
 
 /* ------------------------------------------------------------------ layout */
 
+/* the help pane on the right (F1), as pinsel's */
+static double
+help_w(void)
+{
+	return help_open ? round(fmin(fmax(char_w * 46, win_w * 0.3), win_w * 0.45)) : 0;
+}
+
+static double grid_w(void) { return win_w - help_w(); }
+
 static int
 visible_rows(void)
 {
@@ -934,7 +1158,7 @@ ensure_visible(void)
 	if(cy < scroll_y) scroll_y = cy;
 	if(cy >= scroll_y + full) scroll_y = cy - full + 1;
 	if(cx < scroll_x) scroll_x = cx;
-	while(scroll_x < cx && col_x(cx) + col_w[cx] > win_w) scroll_x++;
+	while(scroll_x < cx && col_x(cx) + col_w[cx] > grid_w()) scroll_x++;
 }
 
 static void
@@ -953,7 +1177,7 @@ static int
 hit(double px, double py, int *c, int *r)
 {
 	double x;
-	if(py < bar_h || py >= win_h - bar_h) return 0;
+	if(py < bar_h || py >= win_h - bar_h || px >= grid_w()) return 0;
 	*r = py < grid_y() ? -1 : scroll_y + (int)((py - grid_y()) / row_h);
 	if(*r >= ROWS) *r = ROWS - 1;
 	if(px < rowhdr_w) { *c = -1; return 1; }
@@ -964,13 +1188,43 @@ hit(double px, double py, int *c, int *r)
 static int
 border_at(double px, double py)
 {
-	if(py < bar_h || py >= grid_y()) return -1;
+	if(py < bar_h || py >= grid_y() || px >= grid_w()) return -1;
 	for(int c = scroll_x; c < COLS; c++) {
 		double x = col_x(c) + col_w[c];
-		if(x > win_w + pad) break;
+		if(x > grid_w() + pad) break;
 		if(fabs(px - x) <= pad) return c;
 	}
 	return -1;
+}
+
+/* --------------------------------------------------------------- minibuffer
+ *
+ * A prompt in the bottom bar, nebu style, with emacs completion listed above it. */
+
+enum { P_NONE, P_GOTO, P_OPEN, P_SAVE, P_CMD, P_DESCRIBE, P_ISEARCH };
+static struct {
+	int kind;                  /* P_NONE: closed */
+	const char *label;
+	int sel, top;              /* the chosen candidate (-1 none), the first one shown */
+	int moved;                 /* C-n / C-p chose one: RET and TAB take it */
+	int confirm;               /* RET was pressed once on a risky answer */
+	int back;                  /* isearch backward */
+	int ox, oy, oax, oay, osx, osy; /* isearch: where it started */
+} mini;
+static char last_search[256];
+
+typedef struct { char name[NAME_MAX + 2]; char note[96]; int dir; } Cand;
+#define MAX_CAND 512
+#define SHOW_CAND 10
+static Cand cand[MAX_CAND];
+static int ncand;
+
+static Text *
+text_target(void)
+{
+	if(mini.kind) return &mb;
+	if(editing) return &ed;
+	return NULL;
 }
 
 /* ----------------------------------------------------------------- drawing */
@@ -993,53 +1247,83 @@ static double
 text_width(const char *s)
 {
 	int w, h;
+	pango_layout_set_attributes(layout, NULL);
 	pango_layout_set_width(layout, -1);
 	pango_layout_set_text(layout, s, -1);
 	pango_layout_get_pixel_size(layout, &w, &h);
 	return w;
 }
 
-/* x of the caret after the last character; for right-to-left text such as
- * Arabic the logical end is on the left */
+/* x of the caret before byte idx of s; for right-to-left text such as Arabic the logical
+ * end is on the left */
 static double
-caret_x(const char *s)
+caret_x(const char *s, size_t idx)
 {
 	PangoRectangle r;
 	char *valid = g_utf8_validate(s, -1, NULL) ? NULL : g_utf8_make_valid(s, -1);
+	const char *t = valid ? valid : s;
+	if(idx > strlen(t)) idx = strlen(t);
+	pango_layout_set_attributes(layout, NULL);
 	pango_layout_set_width(layout, -1);
-	pango_layout_set_text(layout, valid ? valid : s, -1);
-	pango_layout_get_cursor_pos(layout, (int)strlen(valid ? valid : s), &r, NULL);
+	pango_layout_set_text(layout, t, -1);
+	pango_layout_get_cursor_pos(layout, (int)idx, &r, NULL);
 	g_free(valid);
 	return r.x / (double)PANGO_SCALE;
 }
 
 /* align: 0 left, 1 right, 2 center. text is clipped with an ellipsis */
 static double
-draw_text(cairo_t *cr, const char *s, double x, double y, double w, int align, const Color *c)
+draw_text_attr(cairo_t *cr, const char *s, double x, double y, double w, int align, const Color *c, PangoAttrList *attrs)
 {
 	int tw, th;
 	char *valid = NULL;
 	if(!*s || w <= 0) return 0;
 	if(!g_utf8_validate(s, -1, NULL)) s = valid = g_utf8_make_valid(s, -1);
 	pango_layout_set_text(layout, s, -1);
+	pango_layout_set_attributes(layout, attrs);
 	pango_layout_set_width(layout, (int)(w * PANGO_SCALE));
 	pango_layout_set_alignment(layout, align == 1 ? PANGO_ALIGN_RIGHT : align == 2 ? PANGO_ALIGN_CENTER : PANGO_ALIGN_LEFT);
 	pango_layout_get_pixel_size(layout, &tw, &th);
 	set_color(cr, c);
 	cairo_move_to(cr, x, y + (row_h - th) / 2);
 	pango_cairo_show_layout(cr, layout);
+	pango_layout_set_attributes(layout, NULL);
 	g_free(valid);
 	return tw;
 }
 
-static void
-outline(cairo_t *cr, double x, double y, double w, double h, double lw, const Color *c, int dashed)
+static double
+draw_text(cairo_t *cr, const char *s, double x, double y, double w, int align, const Color *c)
 {
-	double d = lw * 3;
+	return draw_text_attr(cr, s, x, y, w, align, c, NULL);
+}
+
+/* a label in a box, the way pinsel and the other programs mark a mode or themselves */
+static double
+chip(cairo_t *cr, const char *s, double x, double y, double h, const Color *fg, const Color *bg)
+{
+	double w = text_width(s) + 2 * pad;
+	fill_rect(cr, x, y, w, h, bg);
+	draw_text(cr, s, x + pad, y + (h - row_h) / 2, w, 0, fg);
+	return w;
+}
+
+/* a section heading: the label in c_dim and a c_grid rule to the right edge */
+static void
+heading(cairo_t *cr, const char *s, double x, double y, double w)
+{
+	double tw = draw_text(cr, s, x, y, w, 0, &c_dim);
+	fill_rect(cr, x + tw + pad, round(y + row_h / 2), w - tw - pad, lw, &c_grid);
+}
+
+static void
+outline(cairo_t *cr, double x, double y, double w, double h, double l, const Color *c, int dashed)
+{
+	double d = l * 3;
 	set_color(cr, c);
-	cairo_set_line_width(cr, lw);
+	cairo_set_line_width(cr, l);
 	cairo_set_dash(cr, &d, dashed, 0);
-	cairo_rectangle(cr, x + lw / 2, y + lw / 2, w - lw, h - lw);
+	cairo_rectangle(cr, x + l / 2, y + l / 2, w - l, h - l);
 	cairo_stroke(cr);
 	cairo_set_dash(cr, NULL, 0, 0);
 }
@@ -1055,27 +1339,56 @@ range_box(int ax, int ay, int bx, int by, double *x, double *y, double *w, doubl
 	if(by >= scroll_y + rows) by = scroll_y + rows;
 	*x = col_x(ax), *w = col_x(bx) + col_w[bx] - *x;
 	*y = grid_y() + (ay - scroll_y) * row_h, *h = (by - ay + 1) * row_h;
-	return *x < win_w;
+	return *x < grid_w();
 }
 
+/* one line of editable text with its caret (and region), scrolled so that the caret stays
+ * in [lx, lx + avail) */
 static void
-draw(void)
+draw_edit_line(cairo_t *cr, const Text *t, const char *s, size_t caret, double lx, double y, double avail,
+	const Color *c, int show_caret)
 {
-	cairo_t *cr = cairo_create(surface);
+	double tw = text_width(s), cx_ = caret_x(s, caret), x;
+	PangoAttrList *attrs = NULL;
+	if(t && t->mark_on && t->mark != t->caret) {
+		PangoAttribute *a = pango_attr_background_new((guint16)(c_region.r * 65535),
+			(guint16)(c_region.g * 65535), (guint16)(c_region.b * 65535));
+		a->start_index = (guint)(t->mark < t->caret ? t->mark : t->caret);
+		a->end_index = (guint)(t->mark < t->caret ? t->caret : t->mark);
+		attrs = pango_attr_list_new();
+		pango_attr_list_insert(attrs, a);
+	}
+	cairo_save(cr);
+	cairo_rectangle(cr, lx, y, avail, row_h);
+	cairo_clip(cr);
+	x = cx_ + lw * 3 > avail ? lx + avail - cx_ - lw * 3 : lx;
+	if(x + cx_ < lx + lw * 3) x = lx + lw * 3 - cx_; /* caret on the left (rtl) */
+	if(x > lx && tw <= avail) x = lx;
+	draw_text_attr(cr, s, x, y, tw + 2, 0, c, attrs);
+	if(show_caret)
+		fill_rect(cr, x + cx_ + (caret == strlen(s) && cx_ >= tw ? lw : 0), y + (row_h - line_h) / 2, lw * 1.5, line_h, &c_accent);
+	cairo_restore(cr);
+	if(attrs) pango_attr_list_unref(attrs);
+}
+
+static void draw_help(cairo_t *cr);
+static void draw_cands(cairo_t *cr);
+
+static void
+draw_grid(cairo_t *cr)
+{
 	char buf[128];
 	int rows = visible_rows(), k = V_EMPTY;
-	double x, y, w, h, gw = 1, lw = fmax(1, round(dpi / 96));
+	double x, y, w, h, gw = 1, gwd = grid_w();
 	Rect ref;
 	int has_ref = parse_formula(cells[cy][cx], &ref);
 
-	pango_cairo_update_context(cr, pctx);
-	pango_layout_context_changed(layout);
-	cairo_push_group(cr);
-	fill_rect(cr, 0, 0, win_w, win_h, &c_bg);
-
+	cairo_save(cr);
+	cairo_rectangle(cr, 0, bar_h, gwd, win_h - 2 * bar_h);
+	cairo_clip(cr);
 	/* --- cells */
 	cairo_save(cr);
-	cairo_rectangle(cr, 0, grid_y(), win_w, win_h - bar_h - grid_y());
+	cairo_rectangle(cr, 0, grid_y(), gwd, win_h - bar_h - grid_y());
 	cairo_clip(cr);
 	if(has_ref && range_box(ref.ax, ref.ay, ref.bx, ref.by, &x, &y, &w, &h))
 		fill_rect(cr, x, y, w, h, &c_ref_fill);
@@ -1083,13 +1396,13 @@ draw(void)
 		fill_rect(cr, x, y, w, h, &c_sel_fill);
 	set_color(cr, &c_grid);
 	for(int r = 0; r <= rows; r++)
-		cairo_rectangle(cr, 0, grid_y() + r * row_h - gw, win_w, gw);
-	for(int c = scroll_x; c < COLS && (x = col_x(c)) < win_w; c++)
+		cairo_rectangle(cr, 0, grid_y() + r * row_h - gw, gwd, gw);
+	for(int c = scroll_x; c < COLS && (x = col_x(c)) < gwd; c++)
 		cairo_rectangle(cr, x + col_w[c] - gw, grid_y(), gw, win_h);
 	cairo_fill(cr);
 	for(int r = scroll_y; r < scroll_y + rows && r < ROWS; r++) {
 		y = grid_y() + (r - scroll_y) * row_h;
-		for(int c = scroll_x; c < COLS && (x = col_x(c)) < win_w; c++) {
+		for(int c = scroll_x; c < COLS && (x = col_x(c)) < gwd; c++) {
 			const char *raw = cells[r][c], *t;
 			const Color *col = &c_text;
 			int align = 0;
@@ -1108,13 +1421,13 @@ draw(void)
 	if(range_box(SX, SY, EX, EY, &x, &y, &w, &h))
 		outline(cr, x, y, w, h, lw, &c_accent, 0);
 	if(range_box(cx, cy, cx, cy, &x, &y, &w, &h))
-		outline(cr, x, y, w, h, 2 * lw, &c_fg, 0);
+		outline(cr, x, y, w, h, 2 * lw, editing ? &c_accent : &c_fg, 0);
 	cairo_restore(cr);
 
 	/* --- column header */
 	y = bar_h;
-	fill_rect(cr, 0, y, win_w, row_h, &c_hdr_bg);
-	for(int c = scroll_x; c < COLS && (x = col_x(c)) < win_w; c++) {
+	fill_rect(cr, 0, y, gwd, row_h, &c_hdr_bg);
+	for(int c = scroll_x; c < COLS && (x = col_x(c)) < gwd; c++) {
 		int sel = c >= SX && c <= EX;
 		if(sel) fill_rect(cr, x, y, col_w[c], row_h, &c_hdr_sel);
 		fill_rect(cr, x + col_w[c] - gw, y, gw, row_h, &c_grid);
@@ -1131,12 +1444,43 @@ draw(void)
 		draw_text(cr, buf, 0, y, rowhdr_w - pad, 1, sel ? &c_accent : &c_dim);
 	}
 	fill_rect(cr, 0, bar_h, rowhdr_w, row_h, &c_hdr_bg);
+	cairo_restore(cr);
+}
 
-	/* --- top bar: selection, file */
+static void
+draw_top(cairo_t *cr)
+{
+	char buf[128], right[128] = "";
+	double x, y = (bar_h - row_h) / 2, rw = 0;
+	int w, h;
 	fill_rect(cr, 0, 0, win_w, bar_h, &c_bg);
+	/* the app chip and the rule: the accent with the keyboard, white without, as fvwm's
+	 * borders and emacs's mode-line-inactive */
+	x = chip(cr, "nebu", 0, 0, bar_h - lw, focused ? &c_bg : &c_fg, focused ? &c_accent : &c_bg) + pad;
 	if(SX == EX && SY == EY) fmt_ref(buf, sizeof buf, cx, cy);
 	else fmt_rect(buf, sizeof buf, SX, SY, EX, EY);
-	x = pad + draw_text(cr, buf, pad, (bar_h - row_h) / 2, rowhdr_w * 3, 0, &c_accent) + 3 * pad;
+	x += draw_text(cr, buf, x, y, rowhdr_w * 3, 0, &c_accent) + 3 * pad;
+
+	/* right: the size and sum of a selection, else the used area */
+	if(used_bounds(&w, &h) && (SX != EX || SY != EY)) {
+		double sum = 0;
+		int nums = 0, k;
+		for(int r = SY; r <= EY && r < h; r++)
+			for(int c = SX; c <= EX && c < w; c++)
+				if(cells[r][c]) {
+					Val v = eval_cell(c, r);
+					if(v.t == V_NUM) sum += v.n, nums++;
+				}
+		(void)k;
+		if(nums) snprintf(right, sizeof right, "%d × %d   sum %s", EX - SX + 1, EY - SY + 1, fmt_num(sum));
+		else snprintf(right, sizeof right, "%d × %d", EX - SX + 1, EY - SY + 1);
+	} else if(used_bounds(&w, &h)) {
+		char r2[32];
+		fmt_rect(r2, sizeof r2, 0, 0, w - 1, h - 1);
+		snprintf(right, sizeof right, "%s used", r2);
+	}
+	if(*right) rw = draw_text(cr, right, win_w / 2.0, y, win_w / 2.0 - pad, 1, &c_dim) + 3 * pad;
+
 	{ /* paths read left to right, even with arabic or hebrew names: the whole
 	   * path is a left-to-right isolate (LRI..PDI) and a left-to-right mark
 	   * after every '/' keeps the components in order */
@@ -1147,48 +1491,78 @@ draw(void)
 			if(*q == '/') o += sprintf(o, "\u200e");
 		}
 		sprintf(o, "\u2069");
-		x += draw_text(cr, p, x, (bar_h - row_h) / 2, win_w - x - 4 * pad, 0, is_dir ? &c_dir : &c_fg);
+		x += draw_text(cr, p, x, y, win_w - x - rw - 4 * pad, 0, is_dir ? &c_dir : &c_fg);
 	}
-	if(dirty) draw_text(cr, "*", x + pad, (bar_h - row_h) / 2, 4 * pad, 0, &c_ref);
-	fill_rect(cr, 0, bar_h - lw, win_w, lw, &c_accent);
+	if(dirty) draw_text(cr, "*", x + pad, y, 4 * pad, 0, &c_warn);
+	fill_rect(cr, 0, bar_h - lw, win_w, lw, focused ? &c_accent : &c_fg);
+}
 
-	/* --- bottom bar: cell content and result, or a message */
-	y = win_h - bar_h;
-	fill_rect(cr, 0, y, win_w, bar_h, &c_bg);
-	fill_rect(cr, 0, y, win_w, lw, &c_grid);
-	y += (bar_h - row_h) / 2;
+static const char *
+mini_hint(void)
+{
+	switch(mini.kind) {
+	case P_GOTO: return "B500, C10:D20, 4000 or F   C-g quits";
+	case P_OPEN: case P_SAVE: return "TAB completes   C-n C-p choose   ~ is home   C-g quits";
+	case P_CMD: return "TAB completes   C-n C-p choose   RET runs   C-g quits";
+	case P_DESCRIBE: return "TAB completes   RET describes   C-g quits";
+	case P_ISEARCH: return "C-s next   C-r previous   RET stays   C-g returns";
+	}
+	return "";
+}
+
+static void
+draw_bottom(cairo_t *cr)
+{
+	char buf[160];
+	double y0 = win_h - bar_h, y = y0 + (bar_h - row_h) / 2, rw = 0, lx = pad, avail;
+	int k = V_EMPTY;
+	fill_rect(cr, 0, y0, win_w, bar_h, &c_bg);
+	fill_rect(cr, 0, y0, win_w, lw, &c_grid);
+
+	/* right: a pending prefix, a message, the prompt's hints or the result of a formula */
+	if(*pending || describing) {
+		snprintf(buf, sizeof buf, "%s%s%s", describing ? "describe key: " : "", pending, *pending ? "-" : "");
+		rw = draw_text(cr, buf, win_w / 2.0, y, win_w / 2.0 - pad, 1, &c_accent) + 3 * pad;
+	} else if(*message)
+		rw = draw_text(cr, message, win_w * 0.25, y, win_w * 0.75 - pad, 1, message_color) + 3 * pad;
+	else if(mini.kind)
+		rw = draw_text(cr, mini_hint(), win_w / 2.0, y, win_w / 2.0 - pad, 1, &c_dim) + 3 * pad;
+	avail = win_w - 2 * pad - rw;
+
+	if(mini.kind) {
+		double w = chip(cr, mini.label, 0, y0 + lw, bar_h - lw, &c_accent, &c_hdr_sel) + pad;
+		draw_edit_line(cr, &mb, mb.s ? mb.s : "", mb.caret, w, y, win_w - w - rw - pad, &c_fg, 1);
+		return;
+	}
 	{
-		const char *label = prompt == 'g' ? "go to" : prompt == 'o' ? "open" : prompt == 's' ? "save as" : NULL;
-		const char *raw = label ? pbuf : cells[cy][cx] ? cells[cy][cx] : "";
-		const char *res = !label && has_ref ? cell_text(cx, cy, &k) : NULL;
-		const char *hint = prompt == 'g' ? "B500, C10:D20, 4000 or F    Esc cancels"
-			: label ? "Tab completes    Esc cancels" : NULL;
-		double avail = win_w - 2 * pad, rw = 0, tw, lx = pad, cx_;
-		if(*message) rw = draw_text(cr, message, pad, y, avail, 1, message_color) + 3 * pad;
-		else if(hint) rw = draw_text(cr, hint, win_w / 2.0, y, win_w / 2.0 - pad, 1, &c_dim) + 3 * pad;
-		else if(res) {
+		Rect ref;
+		const char *raw = editing ? ed.s : cells[cy][cx] ? cells[cy][cx] : "";
+		int has_ref = parse_formula(raw, &ref);
+		const char *res = has_ref && !rw ? cell_text(cx, cy, &k) : NULL;
+		if(res) {
 			snprintf(buf, sizeof buf, "= \u2068%s\u2069", res); /* isolate rtl results */
 			rw = draw_text(cr, buf, win_w / 2.0, y, win_w / 2.0 - pad, 1, k == V_ERR ? &c_error : &c_accent) + 3 * pad;
+			avail = win_w - 2 * pad - rw;
 		}
-		avail -= rw;
-		if(label) {
-			fill_rect(cr, 0, y - (bar_h - row_h) / 2, text_width(label) + 2 * pad, bar_h, &c_hdr_sel);
-			lx = draw_text(cr, label, pad, y, avail, 0, &c_accent) + 3 * pad;
-			avail -= lx - pad;
-		}
-		tw = text_width(raw);
-		cx_ = caret_x(raw);
-		cairo_save(cr);
-		cairo_rectangle(cr, lx, y, avail, row_h);
-		cairo_clip(cr);
-		/* scroll long content so that the caret stays visible */
-		x = cx_ + lw * 3 > avail ? lx + avail - cx_ - lw * 3 : lx;
-		if(cx_ < tw && x + cx_ < lx + lw * 3) x = lx + lw * 3 - cx_; /* caret on the left (rtl) */
-		draw_text(cr, raw, x, y, tw + 2, 0, has_ref && !label ? &c_accent : &c_fg);
-		fill_rect(cr, x + cx_ + (cx_ < tw ? -lw * 2.5 : lw), y + (row_h - line_h) / 2, lw * 1.5, line_h, &c_accent);
-		cairo_restore(cr);
+		draw_edit_line(cr, editing ? &ed : NULL, raw, editing ? ed.caret : strlen(raw), lx, y, avail,
+			has_ref ? &c_accent : &c_fg, 1);
 	}
+}
 
+static void
+draw(void)
+{
+	cairo_t *cr = cairo_create(surface);
+	if(*message && now() - message_time >= 8) message[0] = 0;
+	pango_cairo_update_context(cr, pctx);
+	pango_layout_context_changed(layout);
+	cairo_push_group(cr);
+	fill_rect(cr, 0, 0, win_w, win_h, &c_bg);
+	draw_grid(cr);
+	draw_help(cr);
+	draw_top(cr);
+	draw_cands(cr);
+	draw_bottom(cr);
 	cairo_pop_group_to_source(cr);
 	cairo_paint(cr);
 	cairo_destroy(cr);
@@ -1201,6 +1575,7 @@ draw(void)
 static void
 move(int dx, int dy, int extend)
 {
+	editing = 0;
 	cx += dx, cy += dy;
 	if(cx < 0) cx = 0;
 	if(cy < 0) cy = 0;
@@ -1211,37 +1586,9 @@ move(int dx, int dy, int extend)
 }
 
 static void
-set_cursor(int x, int y)
+set_cursor(int x, int y, int extend)
 {
-	move(x - cx, y - cy, 0);
-}
-
-static void
-insert_text(const char *s)
-{
-	const char *old = cells[cy][cx] ? cells[cy][cx] : "";
-	char *n = xmalloc(strlen(old) + strlen(s) + 1);
-	sprintf(n, "%s%s", old, s);
-	set_cell(cx, cy, n);
-	free(n);
-	ax_ = cx, ay_ = cy;
-	update_title();
-}
-
-static void
-erase(void)
-{
-	char *s = cells[cy][cx], *n;
-	size_t len;
-	if(SX != EX || SY != EY) { clear_selection(); return; }
-	if(!s) return;
-	n = xstrdup(s);
-	len = strlen(n);
-	while(len && (n[--len] & 0xc0) == 0x80); /* drop one utf-8 sequence */
-	n[len] = 0;
-	set_cell(cx, cy, n);
-	free(n);
-	update_title();
+	move(x - cx, y - cy, extend);
 }
 
 /* write the reference of range into cell (x,y) */
@@ -1255,28 +1602,29 @@ write_ref(int x, int y, int ax, int ay, int bx, int by)
 	}
 	fmt_rect(buf, sizeof buf, ax, ay, bx, by);
 	set_cell(x, y, buf);
-	set_cursor(x, y);
+	set_cursor(x, y, 0);
 	update_title();
 }
 
-/* shift+enter: the cursor cell receives a reference to the rest of the selection */
+/* S-RET: the cursor cell receives a reference to the rest of the selection */
 static void
 inject(void)
 {
 	int ax = SX, ay = SY, bx = EX, by = EY;
-	if(ax == bx && ay == by) return;
+	if(ax == bx && ay == by) { msg(&c_dim, "select a range first: the cursor cell gets a formula for the rest"); return; }
 	if(ay != by) {
 		if(cy == by) by--;
 		else if(cy == ay) ay++;
-		else { msg(&c_error, "cursor must be on the selection edge"); return; }
+		else { msg(&c_error, "the cursor must be on the edge of the selection"); return; }
 	} else {
 		if(cx == bx) bx--;
 		else if(cx == ax) ax++;
 	}
+	mark_on = 0;
 	write_ref(cx, cy, ax, ay, bx, by);
 }
 
-/* ctrl+arrow: jump to the edge of the current block of data */
+/* jump to the edge of the current block of data */
 static void
 jump(int dx, int dy, int extend)
 {
@@ -1289,20 +1637,6 @@ jump(int dx, int dy, int extend)
 		for(x += dx, y += dy; !cells[y][x] && INSIDE(x + dx, y + dy); x += dx, y += dy);
 #undef INSIDE
 	move(x - cx, y - cy, extend);
-}
-
-/* ------------------------------------------------------------------ prompt */
-
-
-static void
-prompt_start(int kind)
-{
-	char dir[PATH_MAX];
-	prompt = kind, prompt_confirm = 0, pbuf[0] = 0;
-	if(kind == 'g') return;
-	if(kind == 's' && !is_dir) { snprintf(pbuf, sizeof pbuf, "%s", pretty_path()); return; }
-	base_dir(dir);
-	snprintf(pbuf, sizeof pbuf, "%s%s", tilde(dir), strcmp(dir, "/") ? "/" : "");
 }
 
 static int
@@ -1326,9 +1660,610 @@ go_to(const char *s)
 	if(*s) return 0;
 	cx = x1, cy = y1;
 	ensure_visible();
-	set_cursor(x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1);
+	set_cursor(x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, 0);
 	ax_ = x0 < x1 ? x1 : x0, ay_ = y0 < y1 ? y1 : y0;
 	return 1;
+}
+
+static void
+undo_redo(int redo)
+{
+	Log *from = redo ? &redo_log : &undo_log, *to = redo ? &undo_log : &redo_log;
+	unsigned g;
+	int n = 0;
+	editing = 0;
+	if(!from->n) { msg(&c_dim, redo ? "no further redo information" : "no further undo information"); return; }
+	g = from->v[from->n - 1].grp;
+	undo_into = to;
+	while(from->n && from->v[from->n - 1].grp == g) {
+		Change c = from->v[--from->n];
+		set_cell(c.x, c.y, c.old);  /* logs the inverse into `to` */
+		if(!n++) cx = ax_ = c.x, cy = ay_ = c.y;
+		free(c.old);
+	}
+	undo_into = &undo_log;
+	ensure_visible();
+	update_title();
+	msg(&c_dim, "%s (%d cell%s)", redo ? "redo" : "undo", n, n == 1 ? "" : "s");
+}
+
+/* incremental search over what the cells hold and show, in reading order */
+static int
+isearch_from(int start, int dir, int skip)
+{
+	int w, h, total, i;
+	const char *q = mb.s && *mb.s ? mb.s : last_search;
+	if(!*q || !used_bounds(&w, &h)) return 0;
+	total = h * COLS;
+	if(start >= total) start = total - 1;
+	for(int n = 0; n < total; n++) {
+		int k;
+		i = ((start + dir * (n + skip)) % total + total) % total;
+		const char *raw = cells[i / COLS][i % COLS];
+		if(!raw) continue;
+		if(strcasestr(raw, q) || strcasestr(cell_text(i % COLS, i / COLS, &k), q)) {
+			cx = ax_ = i % COLS, cy = ay_ = i / COLS;
+			ensure_visible();
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+isearch_update(int skip)
+{
+	const char *q = mb.s && *mb.s ? mb.s : skip ? last_search : "";
+	if(!*q) return;
+	if(isearch_from(skip ? cy * COLS + cx : mini.oy * COLS + mini.ox, mini.back ? -1 : 1, skip))
+		message[0] = 0;
+	else
+		msg(&c_error, "failing isearch: %s", q);
+}
+
+/* ---------------------------------------------------------------- commands
+ *
+ * The keys are emacs's (INTERFACE.md): a table of key sequences that name commands, and a
+ * table of the commands with their documentation. M-x runs any command by its name, C-h k
+ * and C-h f describe them, F1 lists them. A text key (CF_TEXT) works on the minibuffer when
+ * it is open, else on the cell being edited, else on the grid. */
+
+#define CF_TEXT 1              /* works on text: does not end the editing of a cell */
+#define CF_MINI 2              /* also in the minibuffer */
+#define CF_KEEP 4              /* leaves the editing of a cell alone */
+
+enum { G_MOVE, G_SEL, G_EDIT, G_FILE, G_HELP, G_LAST };
+static const char *group_name[G_LAST] = { "moving", "selection and clipboard", "changing cells", "files", "help and view" };
+
+typedef struct {
+	const char *name;
+	void (*fn)(int);
+	int arg, flags, group;
+	const char *doc;
+} Cmd;
+typedef struct { const char *keys, *cmd; } Bind;
+
+static int ext(void) { return shift_sel || mark_on; }
+
+static int
+last_used_col(int r)
+{
+	for(int c = COLS - 1; c >= 0; c--)
+		if(cells[r][c]) return c;
+	return 0;
+}
+
+static void mini_open(int kind, const char *label, const char *init);
+static void mini_close(void);
+static void mini_accept(void);
+static void mini_complete(void);
+static void cand_move(int d);
+static void setup_font(void);
+
+static void
+c_char(int a)
+{
+	Text *t = text_target();
+	if(t) { t->caret = a > 0 ? u_next(t, t->caret) : u_prev(t, t->caret); return; }
+	move(a, 0, ext());
+}
+
+static void
+c_cell(int a)
+{
+	if(mini.kind) { c_char(a); return; }
+	move(a, 0, ext());
+}
+
+static void
+c_line(int a)
+{
+	if(mini.kind) { cand_move(a); return; }
+	move(0, a, ext());
+}
+
+static void
+c_eol(int a)
+{
+	Text *t = text_target();
+	if(t) { t->caret = a ? t->n : 0; return; }
+	move(a ? last_used_col(cy) - cx : -cx, 0, ext());
+}
+
+static void
+c_row_edge(int a)
+{
+	if(mini.kind) { mb.caret = a ? mb.n : 0; return; }
+	move(a ? COLS - 1 - cx : -cx, 0, ext());
+}
+
+static void
+c_word(int a)
+{
+	Text *t = text_target();
+	if(t) { t->caret = a > 0 ? word_end(t, t->caret) : word_start(t, t->caret); return; }
+	jump(a, 0, ext());
+}
+
+static void c_para(int a) { jump(0, a, ext()); }
+
+static void
+c_jump(int a)
+{
+	static const int d[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+	jump(d[a][0], d[a][1], ext());
+}
+
+static void
+c_buf_edge(int a)
+{
+	int w, h;
+	if(!a) { set_cursor(0, 0, ext()); return; }
+	used_bounds(&w, &h);
+	set_cursor(w ? w - 1 : 0, h ? h - 1 : 0, ext());
+}
+
+static void
+c_page(int a)
+{
+	if(help_open) { help_scroll += a * (visible_rows() - 2); return; }
+	move(0, a * (visible_rows() - 1), ext());
+	scroll_by(0, a * (visible_rows() - 1));
+	ensure_visible();
+}
+
+static void
+c_recenter(int a)
+{
+	(void)a;
+	scroll_y = cy - visible_rows() / 2;
+	scroll_by(0, 0);
+}
+
+static void
+c_set_mark(int a)
+{
+	Text *t = text_target();
+	(void)a;
+	if(t) { t->mark = t->caret, t->mark_on = 1; msg(&c_dim, "mark set"); return; }
+	mark_on = 1;
+	ax_ = cx, ay_ = cy;
+	msg(&c_dim, "mark set - move to select, C-w cuts, M-w copies, C-g leaves");
+}
+
+static void
+c_mark_whole(int a)
+{
+	Text *t = text_target();
+	(void)a;
+	if(t) { t->mark = 0, t->caret = t->n, t->mark_on = 1; return; }
+	select_all();
+	mark_on = 0;
+}
+
+static void
+c_kill_region(int kill)
+{
+	Text *t = text_target();
+	if(t) {
+		size_t a, b;
+		if(!t->mark_on) { msg(&c_dim, "the mark is not set - C-SPC sets it"); return; }
+		a = t->mark < t->caret ? t->mark : t->caret, b = t->mark < t->caret ? t->caret : t->mark;
+		copy_text(t->s + a, b - a);
+		if(kill) t_delete(t, a, b);
+		t->mark_on = 0;
+		if(kill) text_changed(t);
+		return;
+	}
+	copy(0);
+	if(kill) clear_selection();
+	mark_on = 0;
+}
+
+static void
+c_copy_values(int a)
+{
+	(void)a;
+	copy(1);
+	mark_on = 0;
+}
+
+static void
+c_yank(int a)
+{
+	(void)a;
+	request_paste(text_target() != NULL);
+}
+
+static void
+c_kill_line(int a)
+{
+	Text *t = text_target();
+	(void)a;
+	if(t) {
+		copy_text(t->s + t->caret, t->n - t->caret);
+		t_delete(t, t->caret, t->n);
+		text_changed(t);
+		return;
+	}
+	/* the rest of the row, from the cursor to Z, is cut */
+	ax_ = COLS - 1, ay_ = cy;
+	copy(0);
+	clear_selection();
+	ax_ = cx;
+	mark_on = 0;
+}
+
+static void
+c_delete(int a)
+{
+	Text *t = text_target();
+	if(!t && a > 0) { clear_selection(); mark_on = 0; return; }
+	if(!t) {
+		if(SX != EX || SY != EY) { clear_selection(); mark_on = 0; return; }
+		begin_edit();
+		t = &ed;
+	}
+	if(t->mark_on && t->mark != t->caret) t_delete(t, t->mark, t->caret);
+	else if(a > 0) t_delete(t, t->caret, u_next(t, t->caret));
+	else t_delete(t, u_prev(t, t->caret), t->caret);
+	t->mark_on = 0;
+	text_changed(t);
+}
+
+static void
+c_kill_word(int a)
+{
+	Text *t = text_target();
+	size_t o;
+	if(!t) { begin_edit(); t = &ed; }
+	o = a > 0 ? word_end(t, t->caret) : word_start(t, t->caret);
+	if(o == t->caret) return;
+	copy_text(t->s + (o < t->caret ? o : t->caret), o < t->caret ? t->caret - o : o - t->caret);
+	t_delete(t, t->caret, o);
+	text_changed(t);
+}
+
+static void
+c_transpose(int a)
+{
+	Text *t = text_target();
+	size_t p, q, e;
+	char tmp[8];
+	(void)a;
+	if(!t) { begin_edit(); t = &ed; }
+	if(t->n < 2 || !t->caret) return;
+	if(t->caret == t->n) t->caret = u_prev(t, t->caret);
+	p = u_prev(t, t->caret), q = t->caret, e = u_next(t, q);
+	if(q - p > sizeof tmp) return;
+	memcpy(tmp, t->s + p, q - p);
+	memmove(t->s + p, t->s + q, e - q);
+	memcpy(t->s + p + (e - q), tmp, q - p);
+	t->caret = e;
+	text_changed(t);
+}
+
+static void
+c_keyboard_quit(int a)
+{
+	(void)a;
+	if(mini.kind) {
+		if(mini.kind == P_ISEARCH) {
+			cx = mini.ox, cy = mini.oy, ax_ = mini.oax, ay_ = mini.oay;
+			scroll_x = mini.osx, scroll_y = mini.osy;
+		}
+		mini_close();
+	} else if(editing) {
+		if(ed.mark_on) ed.mark_on = 0;
+		else editing = 0;
+	} else if(mark_on || SX != EX || SY != EY)
+		mark_on = 0, ax_ = cx, ay_ = cy;
+	else if(help_open)
+		help_open = 0;
+	msg(&c_dim, "quit");
+}
+
+static void c_undo(int redo) { undo_redo(redo); }
+
+static void
+c_isearch(int back)
+{
+	if(mini.kind == P_ISEARCH) {
+		mini.back = back;
+		mini.label = back ? "isearch backward" : "isearch";
+		if(!mb.n && *last_search) { t_set(&mb, last_search); isearch_update(0); return; }
+		isearch_update(1);
+		return;
+	}
+	mini_open(P_ISEARCH, back ? "isearch backward" : "isearch", "");
+	mini.back = back;
+}
+
+static void c_mx(int a) { (void)a; mini_open(P_CMD, "M-x", ""); }
+static void c_describe_function(int a) { (void)a; mini_open(P_DESCRIBE, "describe function", ""); }
+
+static void
+c_describe_key(int a)
+{
+	(void)a;
+	describing = 1;
+}
+
+static void
+c_help(int a)
+{
+	(void)a;
+	help_open = !help_open;
+	help_scroll = 0;
+	ensure_visible();
+}
+
+static void
+c_find_file(int a)
+{
+	char dir[PATH_MAX], init[PATH_MAX + 2];
+	(void)a;
+	base_dir(dir);
+	snprintf(init, sizeof init, "%s%s", tilde(dir), strcmp(dir, "/") ? "/" : "");
+	mini_open(P_OPEN, "find file", init);
+}
+
+static void
+c_write_file(int a)
+{
+	(void)a;
+	if(!is_dir) { mini_open(P_SAVE, "write file", pretty_path()); return; }
+	{
+		char init[PATH_MAX + 2];
+		snprintf(init, sizeof init, "%s/", pretty_path());
+		mini_open(P_SAVE, "write file", init);
+	}
+}
+
+static void c_save(int a) { (void)a; save(); }
+static void c_quit(int a) { (void)a; if(guard('q')) running = 0; }
+static void c_revert(int a) { (void)a; if(guard('r')) reload(); }
+static void c_new(int a) { (void)a; if(guard('n')) new_sheet(); }
+static void c_open_target(int a) { open_cursor(a); }
+static void c_parent(int a) { (void)a; open_parent(); }
+static void c_inject(int a) { (void)a; inject(); }
+static void c_goto(int a) { (void)a; mini_open(P_GOTO, "go to", ""); }
+
+static void
+c_newline(int a)
+{
+	(void)a;
+	if(mini.kind) { mini_accept(); return; }
+	mark_on = 0;
+	move(0, 1, 0);
+}
+
+static void
+c_tab(int a)
+{
+	if(mini.kind) { if(a > 0) mini_complete(); return; }
+	mark_on = 0;
+	move(a, 0, 0);
+}
+
+static void
+c_scale(int a)
+{
+	ui_scale = a > 0 ? ui_scale * 1.1 : a < 0 ? ui_scale / 1.1 : 1;
+	if(ui_scale < 0.5) ui_scale = 0.5;
+	if(ui_scale > 4) ui_scale = 4;
+	setup_font();
+	ensure_visible();
+	msg(&c_dim, "text scale %.0f%%", ui_scale * 100);
+}
+
+static const Cmd cmds[] = {
+	{ "forward-char", c_char, 1, CF_TEXT | CF_MINI, G_MOVE, "move the caret right in text, else the cursor one cell right" },
+	{ "backward-char", c_char, -1, CF_TEXT | CF_MINI, G_MOVE, "move the caret left in text, else the cursor one cell left" },
+	{ "forward-cell", c_cell, 1, CF_MINI, G_MOVE, "move one cell right (S- extends the selection)" },
+	{ "backward-cell", c_cell, -1, CF_MINI, G_MOVE, "move one cell left (S- extends the selection)" },
+	{ "next-line", c_line, 1, CF_MINI, G_MOVE, "move one cell down; in the minibuffer, the next candidate" },
+	{ "previous-line", c_line, -1, CF_MINI, G_MOVE, "move one cell up; in the minibuffer, the previous candidate" },
+	{ "move-beginning-of-line", c_eol, 0, CF_TEXT | CF_MINI, G_MOVE, "the start of the text, else column A" },
+	{ "move-end-of-line", c_eol, 1, CF_TEXT | CF_MINI, G_MOVE, "the end of the text, else the last filled cell of the row" },
+	{ "beginning-of-row", c_row_edge, 0, CF_MINI, G_MOVE, "go to column A" },
+	{ "end-of-row", c_row_edge, 1, CF_MINI, G_MOVE, "go to column Z" },
+	{ "forward-word", c_word, 1, CF_TEXT | CF_MINI, G_MOVE, "a word right in text, else jump right to the edge of the data" },
+	{ "backward-word", c_word, -1, CF_TEXT | CF_MINI, G_MOVE, "a word left in text, else jump left to the edge of the data" },
+	{ "forward-paragraph", c_para, 1, 0, G_MOVE, "jump down to the edge of the data" },
+	{ "backward-paragraph", c_para, -1, 0, G_MOVE, "jump up to the edge of the data" },
+	{ "jump-right", c_jump, 0, 0, G_MOVE, "jump right to the edge of the data block" },
+	{ "jump-left", c_jump, 1, 0, G_MOVE, "jump left to the edge of the data block" },
+	{ "jump-down", c_jump, 2, 0, G_MOVE, "jump down to the edge of the data block" },
+	{ "jump-up", c_jump, 3, 0, G_MOVE, "jump up to the edge of the data block" },
+	{ "beginning-of-buffer", c_buf_edge, 0, 0, G_MOVE, "go to A0" },
+	{ "end-of-buffer", c_buf_edge, 1, 0, G_MOVE, "go to the last used cell" },
+	{ "scroll-up-command", c_page, 1, 0, G_MOVE, "a screen down (the help pane, when it is open)" },
+	{ "scroll-down-command", c_page, -1, 0, G_MOVE, "a screen up (the help pane, when it is open)" },
+	{ "recenter", c_recenter, 0, CF_KEEP, G_MOVE, "scroll so that the cursor is in the middle" },
+	{ "goto-cell", c_goto, 0, 0, G_MOVE, "go to a cell (B500), a range (C10:D20), a row (4000) or a column (F)" },
+	{ "isearch-forward", c_isearch, 0, CF_MINI, G_MOVE, "search the cells as you type; again: the next match" },
+	{ "isearch-backward", c_isearch, 1, CF_MINI, G_MOVE, "search the cells backwards as you type" },
+
+	{ "set-mark-command", c_set_mark, 0, CF_TEXT | CF_MINI, G_SEL, "set the mark: motion then extends the selection (or the region in text)" },
+	{ "mark-whole-buffer", c_mark_whole, 0, CF_TEXT | CF_MINI, G_SEL, "select the whole sheet (the whole text, in text)" },
+	{ "kill-region", c_kill_region, 1, CF_TEXT | CF_MINI, G_SEL, "cut the selection (the region, in text) to the clipboard" },
+	{ "kill-ring-save", c_kill_region, 0, CF_TEXT | CF_MINI, G_SEL, "copy the selection (the region, in text) to the clipboard, tab separated" },
+	{ "copy-values", c_copy_values, 0, 0, G_SEL, "copy the evaluated values of the selection instead of its formulas" },
+	{ "yank", c_yank, 0, CF_TEXT | CF_MINI, G_SEL, "paste the clipboard at the top-left of the selection (into text, as text)" },
+	{ "keyboard-quit", c_keyboard_quit, 0, CF_MINI | CF_KEEP, G_SEL, "leave a prefix, the minibuffer, the cell, the mark or the selection" },
+
+	{ "delete-char", c_delete, 1, CF_TEXT | CF_MINI, G_EDIT, "delete the character after the caret, else clear the selected cells" },
+	{ "delete-backward-char", c_delete, -1, CF_TEXT | CF_MINI, G_EDIT, "delete the character before the caret (clears a selection of several cells)" },
+	{ "kill-word", c_kill_word, 1, CF_TEXT | CF_MINI, G_EDIT, "kill the word after the caret" },
+	{ "backward-kill-word", c_kill_word, -1, CF_TEXT | CF_MINI, G_EDIT, "kill the word before the caret" },
+	{ "kill-line", c_kill_line, 0, CF_TEXT | CF_MINI, G_EDIT, "kill to the end of the text; in the grid, cut the row from the cursor to Z" },
+	{ "transpose-chars", c_transpose, 0, CF_TEXT | CF_MINI, G_EDIT, "swap the two characters at the caret" },
+	{ "newline", c_newline, 0, CF_MINI, G_EDIT, "finish the cell and move down; in the minibuffer, accept" },
+	{ "next-cell", c_tab, 1, CF_MINI, G_EDIT, "finish the cell and move right; in the minibuffer, complete" },
+	{ "previous-cell", c_tab, -1, CF_MINI, G_EDIT, "finish the cell and move left" },
+	{ "inject-reference", c_inject, 0, 0, G_EDIT, "write a formula for the rest of the selection into the cursor cell" },
+	{ "undo", c_undo, 0, 0, G_EDIT, "undo the last change" },
+	{ "redo", c_undo, 1, 0, G_EDIT, "redo what undo undid" },
+
+	{ "find-file", c_find_file, 0, 0, G_FILE, "open a file or a directory (TAB completes)" },
+	{ "save-buffer", c_save, 0, 0, G_FILE, "save the sheet (written atomically)" },
+	{ "write-file", c_write_file, 0, 0, G_FILE, "save the sheet under another name and keep working on that" },
+	{ "revert-buffer", c_revert, 0, 0, G_FILE, "read the file again, throwing away the changes" },
+	{ "new-sheet", c_new, 0, 0, G_FILE, "an empty sheet in the directory of this one (untitled.csv)" },
+	{ "open-cell-target", c_open_target, 0, 0, G_FILE, "open the file or directory named by the value of the cursor cell" },
+	{ "insert-file", c_open_target, 1, 0, G_FILE, "insert the file named by the cursor cell into the sheet at the cursor" },
+	{ "parent-directory", c_parent, 0, 0, G_FILE, "list the directory of this file, or the parent of a listing" },
+	{ "quit", c_quit, 0, 0, G_FILE, "quit nebu (twice with unsaved changes)" },
+
+	{ "help", c_help, 0, CF_KEEP, G_HELP, "show or hide the keys" },
+	{ "describe-key", c_describe_key, 0, CF_KEEP, G_HELP, "say what the next key does" },
+	{ "describe-function", c_describe_function, 0, CF_KEEP, G_HELP, "say what a command does and its keys" },
+	{ "execute-extended-command", c_mx, 0, CF_KEEP, G_HELP, "run any command by its name" },
+	{ "text-scale-increase", c_scale, 1, CF_KEEP, G_HELP, "a larger interface" },
+	{ "text-scale-decrease", c_scale, -1, CF_KEEP, G_HELP, "a smaller interface" },
+	{ "text-scale-reset", c_scale, 0, CF_KEEP, G_HELP, "the interface at the size of Xft.dpi" },
+};
+
+static const Bind keys[] = {
+	{ "C-f", "forward-char" }, { "C-b", "backward-char" },
+	{ "<right>", "forward-cell" }, { "<left>", "backward-cell" },
+	{ "C-n", "next-line" }, { "<down>", "next-line" }, { "C-p", "previous-line" }, { "<up>", "previous-line" },
+	{ "C-a", "move-beginning-of-line" }, { "C-e", "move-end-of-line" },
+	{ "<home>", "beginning-of-row" }, { "<end>", "end-of-row" },
+	{ "M-f", "forward-word" }, { "M-b", "backward-word" },
+	{ "M-}", "forward-paragraph" }, { "M-{", "backward-paragraph" },
+	{ "C-<right>", "jump-right" }, { "C-<left>", "jump-left" }, { "C-<down>", "jump-down" }, { "C-<up>", "jump-up" },
+	{ "M-<", "beginning-of-buffer" }, { "C-<home>", "beginning-of-buffer" },
+	{ "M->", "end-of-buffer" }, { "C-<end>", "end-of-buffer" },
+	{ "C-v", "scroll-up-command" }, { "<next>", "scroll-up-command" },
+	{ "M-v", "scroll-down-command" }, { "<prior>", "scroll-down-command" },
+	{ "C-l", "recenter" },
+	{ "M-g g", "goto-cell" }, { "M-g M-g", "goto-cell" },
+	{ "C-s", "isearch-forward" }, { "C-r", "isearch-backward" },
+
+	{ "C-SPC", "set-mark-command" }, { "C-@", "set-mark-command" }, { "C-x h", "mark-whole-buffer" },
+	{ "C-w", "kill-region" }, { "M-w", "kill-ring-save" }, { "C-c w", "copy-values" }, { "C-y", "yank" },
+	{ "C-g", "keyboard-quit" }, { "ESC", "keyboard-quit" },
+
+	{ "C-d", "delete-char" }, { "<delete>", "delete-char" }, { "DEL", "delete-backward-char" },
+	{ "M-d", "kill-word" }, { "M-DEL", "backward-kill-word" }, { "C-k", "kill-line" }, { "C-t", "transpose-chars" },
+	{ "RET", "newline" }, { "TAB", "next-cell" }, { "<backtab>", "previous-cell" },
+	{ "S-RET", "inject-reference" }, { "C-c r", "inject-reference" },
+	{ "C-/", "undo" }, { "C-_", "undo" }, { "C-x u", "undo" }, { "C-z", "undo" },
+	{ "C-?", "redo" }, { "C-M-_", "redo" },
+
+	{ "C-x C-f", "find-file" }, { "C-x C-s", "save-buffer" }, { "C-x C-w", "write-file" },
+	{ "C-c g", "revert-buffer" }, { "<f5>", "revert-buffer" }, { "C-c n", "new-sheet" },
+	{ "C-c o", "open-cell-target" }, { "C-RET", "open-cell-target" },
+	{ "C-c i", "insert-file" }, { "C-S-RET", "insert-file" },
+	{ "C-c u", "parent-directory" }, { "C-c ^", "parent-directory" },
+	{ "C-x C-c", "quit" },
+
+	{ "<f1>", "help" }, { "C-h b", "help" }, { "C-h ?", "help" },
+	{ "C-h k", "describe-key" }, { "C-h f", "describe-function" }, { "M-x", "execute-extended-command" },
+	{ "C-x C-=", "text-scale-increase" }, { "C-x C-+", "text-scale-increase" },
+	{ "C-x C--", "text-scale-decrease" }, { "C-x C-0", "text-scale-reset" },
+};
+
+#define LEN(a) (sizeof(a) / sizeof *(a))
+
+static const Cmd *
+cmd_find(const char *name)
+{
+	for(size_t i = 0; i < LEN(cmds); i++)
+		if(!strcmp(cmds[i].name, name)) return &cmds[i];
+	return NULL;
+}
+
+static const Bind *
+bind_find(const char *seq)
+{
+	for(size_t i = 0; i < LEN(keys); i++)
+		if(!strcmp(keys[i].keys, seq)) return &keys[i];
+	return NULL;
+}
+
+static int
+bind_prefix(const char *seq)
+{
+	size_t n = strlen(seq);
+	for(size_t i = 0; i < LEN(keys); i++)
+		if(!strncmp(keys[i].keys, seq, n) && keys[i].keys[n] == ' ') return 1;
+	return 0;
+}
+
+/* the keys of a command, as the help shows them: "C-x C-s, <f2>"; at most max of them */
+static const char *
+keys_of(const char *name, int max)
+{
+	static char buf[128];
+	int n = 0;
+	buf[0] = 0;
+	for(size_t i = 0; i < LEN(keys) && n < max; i++)
+		if(!strcmp(keys[i].cmd, name) && strlen(buf) + strlen(keys[i].keys) + 3 < sizeof buf) {
+			if(n++) strcat(buf, ", ");
+			strcat(buf, keys[i].keys);
+		}
+	return buf;
+}
+
+static void
+run_cmd(const Cmd *c)
+{
+	if(mini.kind && !(c->flags & CF_MINI)) {
+		if(mini.kind != P_ISEARCH) {
+			msg(&c_dim, "%s is not for the minibuffer - C-g leaves it", c->name);
+			return;
+		}
+		if(mb.n) snprintf(last_search, sizeof last_search, "%s", mb.s); /* a key ends the search */
+		mini_close();
+	}
+	confirmed = confirm, confirm = 0;
+	if(!(c->flags & (CF_TEXT | CF_KEEP))) editing = 0;
+	if(!(editing && (c->flags & CF_TEXT))) undo_grp++;
+	c->fn(c->arg);
+}
+
+/* --------------------------------------------------------------- minibuffer */
+
+static void
+mini_open(int kind, const char *label, const char *init)
+{
+	if(mini.kind) mini_close();
+	editing = 0;
+	mini.kind = kind, mini.label = label;
+	mini.ox = mini.oax = cx, mini.oy = mini.oay = cy, mini.oax = ax_, mini.oay = ay_;
+	mini.osx = scroll_x, mini.osy = scroll_y;
+	t_set(&mb, init);
+	mini_changed();
+}
+
+static void
+mini_close(void)
+{
+	mini.kind = P_NONE;
+	ncand = 0;
 }
 
 static void
@@ -1340,55 +2275,169 @@ expand(const char *in, char *out)
 		snprintf(out, PATH_MAX, "%s", in);
 }
 
-/* tab: complete the file name in pbuf as far as it is unambiguous */
-static void
-complete(void)
+static const char *cand_query;
+
+static int
+cand_cmp(const void *a, const void *b)
 {
-	char ex[PATH_MAX], dir[PATH_MAX], lcp[NAME_MAX + 2] = "", list[256] = "", full[PATH_MAX * 2];
-	const char *base, *slash;
-	size_t blen, n = 0;
-	int is_d = 0;
-	DIR *d;
-	struct dirent *e;
-	struct stat st;
-	expand(pbuf, ex);
+	const Cand *x = a, *y = b;
+	if(x->dir != y->dir) return y->dir - x->dir;
+	if(cand_query && *cand_query) {
+		int px = !strncmp(x->name, cand_query, strlen(cand_query)), py = !strncmp(y->name, cand_query, strlen(cand_query));
+		if(px != py) return py - px;
+	}
+	return strcmp(x->name, y->name);
+}
+
+/* the directory and the start of the name typed in a path prompt */
+static void
+path_parts(char *dir, const char **base, char *ex)
+{
+	const char *slash;
+	char rel[PATH_MAX * 2];
+	expand(mb.s, ex);
+	if(ex[0] != '/') { /* relative to the directory of the current file */
+		char d[PATH_MAX];
+		base_dir(d);
+		snprintf(rel, sizeof rel, "%s/%s", d, ex);
+		snprintf(ex, PATH_MAX, "%s", rel);
+	}
 	slash = strrchr(ex, '/');
-	if(!slash) snprintf(dir, sizeof dir, "."), base = ex;
-	else snprintf(dir, sizeof dir, "%.*s", slash == ex ? 1 : (int)(slash - ex), ex), base = slash + 1;
-	blen = strlen(base);
-	if(!(d = opendir(dir))) return;
-	while((e = readdir(d))) {
-		if(strncmp(e->d_name, base, blen) || !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-		if(e->d_name[0] == '.' && base[0] != '.') continue;
-		if(!n++) snprintf(lcp, sizeof lcp, "%s", e->d_name);
-		else for(size_t i = 0; lcp[i]; i++)
-			if(lcp[i] != e->d_name[i]) { lcp[i] = 0; break; }
-		if(strlen(list) + strlen(e->d_name) + 4 < sizeof list)
-			strcat(strcat(list, e->d_name), "  ");
-		snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
-		is_d = !stat(full, &st) && S_ISDIR(st.st_mode);
+	snprintf(dir, PATH_MAX, "%.*s", slash == ex ? 1 : (int)(slash - ex), ex);
+	*base = slash + 1;
+}
+
+static void
+cands_update(void)
+{
+	ncand = 0;
+	mini.sel = -1, mini.top = 0, mini.moved = 0;
+	cand_query = NULL;
+	if(mini.kind == P_OPEN || mini.kind == P_SAVE) {
+		char dir[PATH_MAX], ex[PATH_MAX], full[PATH_MAX * 2];
+		const char *base;
+		size_t blen;
+		DIR *d;
+		struct dirent *e;
+		struct stat st;
+		path_parts(dir, &base, ex);
+		blen = strlen(base);
+		if(!(d = opendir(dir))) return;
+		while((e = readdir(d)) && ncand < MAX_CAND) {
+			Cand *c = &cand[ncand];
+			if(strncmp(e->d_name, base, blen) || !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+			if(e->d_name[0] == '.' && base[0] != '.') continue;
+			snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+			c->dir = !stat(full, &st) && S_ISDIR(st.st_mode);
+			snprintf(c->name, sizeof c->name, "%s%s", e->d_name, c->dir ? "/" : "");
+			if(c->dir) c->note[0] = 0;
+			else snprintf(c->note, sizeof c->note, "%s", fmt_num((double)st.st_size));
+			ncand++;
+		}
+		closedir(d);
+	} else if(mini.kind == P_CMD || mini.kind == P_DESCRIBE) {
+		for(size_t i = 0; i < LEN(cmds) && ncand < MAX_CAND; i++) {
+			if(!strstr(cmds[i].name, mb.s)) continue;
+			snprintf(cand[ncand].name, sizeof cand[ncand].name, "%s", cmds[i].name);
+			snprintf(cand[ncand].note, sizeof cand[ncand].note, "%s", keys_of(cmds[i].name, 2));
+			cand[ncand++].dir = 0;
+		}
+		cand_query = mb.s;
 	}
-	closedir(d);
-	if(!n) { msg(&c_error, "no match"); return; }
-	if(strlen(pbuf) + strlen(lcp) - blen + 2 < sizeof pbuf) {
-		strcat(pbuf, lcp + blen);
-		if(n == 1 && is_d) strcat(pbuf, "/");
+	qsort(cand, (size_t)ncand, sizeof *cand, cand_cmp);
+}
+
+static void
+mini_changed(void)
+{
+	mini.confirm = 0;
+	cands_update();
+	if(mini.kind == P_ISEARCH) isearch_update(0);
+}
+
+static void
+cand_move(int d)
+{
+	if(!ncand) return;
+	mini.sel = mini.sel < 0 ? (d > 0 ? 0 : ncand - 1) : (mini.sel + d + ncand) % ncand;
+	mini.moved = 1;
+	if(mini.sel < mini.top) mini.top = mini.sel;
+	if(mini.sel >= mini.top + SHOW_CAND) mini.top = mini.sel - SHOW_CAND + 1;
+}
+
+/* a candidate into the minibuffer: a file name replaces what follows the last slash */
+static void
+take_cand(int i)
+{
+	char t[PATH_MAX * 2];
+	if(mini.kind == P_OPEN || mini.kind == P_SAVE) {
+		const char *slash = strrchr(mb.s, '/');
+		snprintf(t, sizeof t, "%.*s%s", slash ? (int)(slash - mb.s + 1) : 0, mb.s, cand[i].name);
+	} else
+		snprintf(t, sizeof t, "%s", cand[i].name);
+	t_set(&mb, t);
+	mini_changed();
+}
+
+static void
+mini_complete(void)
+{
+	size_t typed, lcp;
+	const char *base;
+	if(mini.moved && mini.sel >= 0) { take_cand(mini.sel); return; }
+	if(mini.kind == P_OPEN || mini.kind == P_SAVE) {
+		char dir[PATH_MAX], ex[PATH_MAX];
+		path_parts(dir, &base, ex);
+		typed = strlen(base);
+	} else if(mini.kind == P_CMD || mini.kind == P_DESCRIBE) {
+		int np = 0, first = -1;
+		for(int i = 0; i < ncand; i++)
+			if(!strncmp(cand[i].name, mb.s, mb.n)) { if(first < 0) first = i; np++; }
+		if(ncand == 1) { take_cand(0); return; }
+		if(!np) { msg(&c_dim, "%d commands contain %s - C-n C-p choose", ncand, mb.s); return; }
+		/* the common prefix of the ones that start with the text */
+		lcp = strlen(cand[first].name);
+		for(int i = 0; i < ncand; i++) {
+			size_t k = 0;
+			if(strncmp(cand[i].name, mb.s, mb.n)) continue;
+			while(k < lcp && cand[i].name[k] == cand[first].name[k]) k++;
+			lcp = k;
+		}
+		if(lcp > mb.n) {
+			char t[NAME_MAX + 2];
+			snprintf(t, sizeof t, "%.*s", (int)lcp, cand[first].name);
+			t_set(&mb, t);
+			mini_changed();
+		} else
+			msg(&c_dim, "%d matches - C-n C-p choose", ncand);
+		return;
+	} else
+		return;
+	if(!ncand) { msg(&c_error, "no match"); return; }
+	if(ncand == 1) { take_cand(0); return; }
+	lcp = strlen(cand[0].name);
+	for(int i = 1; i < ncand; i++) {
+		size_t k = 0;
+		while(k < lcp && cand[i].name[k] == cand[0].name[k]) k++;
+		lcp = k;
 	}
-	if(n > 1) msg(&c_dim, "%s", list);
+	if(lcp > typed) {
+		char t[PATH_MAX * 2];
+		snprintf(t, sizeof t, "%s%.*s", mb.s, (int)(lcp - typed), cand[0].name + typed);
+		t_set(&mb, t);
+		mini_changed();
+	} else
+		msg(&c_dim, "%d matches - C-n C-p choose", ncand);
 }
 
 static int
-prompt_accept(void)
+path_accept(void)
 {
 	char abs[PATH_MAX], old[PATH_MAX], ex[PATH_MAX];
 	struct stat st;
 	int old_dir = is_dir;
-	if(prompt == 'g') {
-		if(!go_to(pbuf)) { msg(&c_error, "not a cell: %s", pbuf); return 0; }
-		return 1;
-	}
-	if(!*pbuf) return 1;
-	expand(pbuf, ex);
+	if(!mb.n) return 1;
+	expand(mb.s, ex);
 	if(ex[0] != '/') { /* relative to the directory of the current file */
 		char dir[PATH_MAX], rel[PATH_MAX * 2];
 		base_dir(dir);
@@ -1396,20 +2445,20 @@ prompt_accept(void)
 		snprintf(ex, sizeof ex, "%s", rel);
 	}
 	absolutize(ex, abs);
-	if(prompt == 'o') {
-		if(dirty && !prompt_confirm) {
-			prompt_confirm = 1;
-			msg(&c_ref, "unsaved changes - Enter again to discard them");
+	if(mini.kind == P_OPEN) {
+		if(dirty && !mini.confirm) {
+			mini.confirm = 1;
+			msg(&c_warn, "modified - RET again discards the changes");
 			return 0;
 		}
 		load(abs);
 		return 1;
 	}
-	/* save as */
+	/* write file */
 	if(!stat(abs, &st) && S_ISDIR(st.st_mode)) { msg(&c_error, "that is a directory"); return 0; }
-	if(!stat(abs, &st) && strcmp(abs, path) && !prompt_confirm) {
-		prompt_confirm = 1;
-		msg(&c_ref, "%s exists - Enter again to overwrite it", tilde(abs));
+	if(!stat(abs, &st) && strcmp(abs, path) && !mini.confirm) {
+		mini.confirm = 1;
+		msg(&c_warn, "%s exists - RET again overwrites it", tilde(abs));
 		return 0;
 	}
 	snprintf(old, sizeof old, "%s", path);
@@ -1422,23 +2471,314 @@ prompt_accept(void)
 }
 
 static void
-prompt_key(KeySym ks, const char *buf, int n, int ctrl)
+mini_accept(void)
 {
-	size_t len = strlen(pbuf);
-	switch(ks) {
-	case XK_Escape: prompt = 0; return;
-	case XK_Return: case XK_KP_Enter: if(prompt_accept()) prompt = 0; return;
-	case XK_Tab: if(prompt != 'g') complete(); return;
-	case XK_BackSpace:
-		while(len && (pbuf[--len] & 0xc0) == 0x80);
-		pbuf[len] = 0, prompt_confirm = 0;
+	switch(mini.kind) {
+	case P_GOTO:
+		if(go_to(mb.s)) mini_close();
+		else msg(&c_error, "not a cell: %s", mb.s);
+		return;
+	case P_ISEARCH:
+		if(mb.n) snprintf(last_search, sizeof last_search, "%s", mb.s);
+		mini_close();
+		return;
+	case P_CMD: case P_DESCRIBE: {
+		const Cmd *c = cmd_find(mini.moved && mini.sel >= 0 ? cand[mini.sel].name : mb.s);
+		const int kind = mini.kind;
+		char keys_buf[128];
+		if(!c && ncand == 1) c = cmd_find(cand[0].name);
+		if(!c) { msg(&c_error, "no command %s - TAB completes", mb.s); return; }
+		mini_close();
+		if(kind == P_DESCRIBE) {
+			snprintf(keys_buf, sizeof keys_buf, "%s", keys_of(c->name, 4));
+			msg(&c_accent, "%s (%s): %s", c->name, *keys_buf ? keys_buf : "M-x only", c->doc);
+			return;
+		}
+		snprintf(this_keys, sizeof this_keys, "M-x %s", c->name);
+		run_cmd(c);
 		return;
 	}
-	if(ctrl && (ks == XK_u || ks == XK_U)) { pbuf[0] = 0, prompt_confirm = 0; return; }
-	if(!ctrl && n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f && len + n < sizeof pbuf - 1) {
-		strcat(pbuf, buf);
-		prompt_confirm = 0;
+	case P_OPEN: case P_SAVE:
+		if(mini.moved && mini.sel >= 0) {
+			int dir = cand[mini.sel].dir;
+			take_cand(mini.sel);
+			if(dir) return;  /* into the directory: keep asking */
+		}
+		if(path_accept()) mini_close();
+		return;
 	}
+}
+
+/* ------------------------------------------------------- candidates, help */
+
+static void
+draw_cands(cairo_t *cr)
+{
+	int n = ncand - mini.top < SHOW_CAND ? ncand - mini.top : SHOW_CAND;
+	double y0, y;
+	if(!mini.kind || n <= 0) return;
+	y0 = win_h - bar_h - n * row_h;
+	fill_rect(cr, 0, y0 - lw, win_w, n * row_h + lw, &c_bg);
+	fill_rect(cr, 0, y0 - lw, win_w, lw, &c_grid);
+	for(int i = 0; i < n; i++) {
+		const Cand *c = &cand[mini.top + i];
+		const int sel = mini.top + i == mini.sel;
+		double nw;
+		y = y0 + i * row_h;
+		if(sel) {
+			fill_rect(cr, 0, y, win_w, row_h, &c_hdr_sel);
+			fill_rect(cr, 0, y, 2 * lw, row_h, &c_accent);
+		}
+		nw = *c->note ? draw_text(cr, c->note, win_w / 2.0, y, win_w / 2.0 - pad, 1, &c_dim) + 3 * pad : 0;
+		draw_text(cr, c->name, 2 * pad, y, win_w - 3 * pad - nw, 0, sel ? &c_accent : c->dir ? &c_dir : &c_fg);
+	}
+	if(ncand > n) {
+		char buf[32];
+		snprintf(buf, sizeof buf, "%d/%d", mini.sel >= 0 ? mini.sel + 1 : 0, ncand);
+		draw_text(cr, buf, win_w / 2.0, y0 - lw - row_h, win_w / 2.0 - pad, 1, &c_dim);
+	}
+}
+
+static void
+draw_help(cairo_t *cr)
+{
+	double x0 = win_w - help_w(), w = help_w() - 2 * pad, y, top = bar_h, bot = win_h - bar_h;
+	double kw = fmin(char_w * 17, w * 0.45);
+	int line = 0, total = 0, page;
+	if(!help_open) return;
+	fill_rect(cr, x0, top, help_w(), bot - top, &c_bg);
+	fill_rect(cr, x0, top, lw, bot - top, &c_grid);
+	cairo_save(cr);
+	cairo_rectangle(cr, x0, top, help_w(), bot - top);
+	cairo_clip(cr);
+	/* count the lines, so that the scroll stays inside them */
+	total = 3;
+	for(int g = 0; g < G_LAST; g++) {
+		total += 2;
+		for(size_t i = 0; i < LEN(cmds); i++) if(cmds[i].group == g) total++;
+	}
+	page = (int)((bot - top - pad) / row_h);
+	if(help_scroll > total - page) help_scroll = total - page;
+	if(help_scroll < 0) help_scroll = 0;
+#define LINE() (y = top + pad / 2 + (line++ - help_scroll) * row_h)
+	x0 += pad;
+	LINE(); draw_text(cr, "help   F1 closes   C-h k a key", x0, y, w, 0, &c_dim);
+	LINE(); draw_text(cr, "C-h f a command   M-x any command", x0, y, w, 0, &c_dim);
+	LINE();
+	for(int g = 0; g < G_LAST; g++) {
+		LINE(); heading(cr, group_name[g], x0, y, w);
+		for(size_t i = 0; i < LEN(cmds); i++) {
+			const char *k;
+			if(cmds[i].group != g) continue;
+			k = keys_of(cmds[i].name, 2);
+			LINE();
+			if(y < top - row_h || y > bot) continue;
+			draw_text(cr, *k ? k : "M-x", x0, y, kw - pad, 0, *k ? &c_accent : &c_dim);
+			draw_text(cr, cmds[i].name, x0 + kw, y, w - kw, 0, &c_text);
+		}
+		LINE();
+	}
+#undef LINE
+	cairo_restore(cr);
+}
+
+/* ------------------------------------------------------------------- keys */
+
+/* a key in emacs's notation: C-x, M-<, S-<left>, C-M-v; 0 for a modifier alone */
+static int
+key_name(KeySym ks, unsigned state, char *out, size_t n)
+{
+	char base[32];
+	int named = 1;
+	switch(ks) {
+	case XK_Return: case XK_KP_Enter: strcpy(base, "RET"); break;
+	case XK_Tab: strcpy(base, "TAB"); break;
+	case XK_ISO_Left_Tab: strcpy(base, "<backtab>"); state &= ~ShiftMask; break;
+	case XK_BackSpace: strcpy(base, "DEL"); break;
+	case XK_Delete: case XK_KP_Delete: strcpy(base, "<delete>"); break;
+	case XK_Escape: strcpy(base, "ESC"); break;
+	case XK_space: case XK_KP_Space: strcpy(base, "SPC"); break;
+	case XK_Left: case XK_KP_Left: strcpy(base, "<left>"); break;
+	case XK_Right: case XK_KP_Right: strcpy(base, "<right>"); break;
+	case XK_Up: case XK_KP_Up: strcpy(base, "<up>"); break;
+	case XK_Down: case XK_KP_Down: strcpy(base, "<down>"); break;
+	case XK_Home: case XK_KP_Home: strcpy(base, "<home>"); break;
+	case XK_End: case XK_KP_End: strcpy(base, "<end>"); break;
+	case XK_Prior: case XK_KP_Prior: strcpy(base, "<prior>"); break;
+	case XK_Next: case XK_KP_Next: strcpy(base, "<next>"); break;
+	case XK_KP_Add: strcpy(base, "+"), named = 0; break;
+	case XK_KP_Subtract: strcpy(base, "-"), named = 0; break;
+	case XK_KP_Divide: strcpy(base, "/"), named = 0; break;
+	default:
+		if(ks >= XK_F1 && ks <= XK_F35) snprintf(base, sizeof base, "<f%d>", (int)(ks - XK_F1 + 1));
+		else if((ks >= 0x21 && ks <= 0x7e) || (ks >= 0xa0 && ks <= 0xff) || (ks >= 0x1000100 && ks <= 0x110ffff)) {
+			gunichar u = ks >= 0x1000000 ? (gunichar)(ks - 0x1000000) : (gunichar)ks;
+			if((state & LockMask) && !(state & ShiftMask)) u = g_unichar_tolower(u);
+			base[g_unichar_to_utf8(u, base)] = 0;
+			named = 0;
+		} else if(IsModifierKey(ks) || ks == XK_ISO_Level3_Shift || ks == XK_Mode_switch || !ks)
+			return 0;
+		else {
+			const char *s = XKeysymToString(ks);
+			snprintf(base, sizeof base, "<%s>", s ? s : "?");
+		}
+	}
+	snprintf(out, n, "%s%s%s%s", state & ControlMask ? "C-" : "", state & Mod1Mask ? "M-" : "",
+		named && (state & ShiftMask) ? "S-" : "", base);
+	return 1;
+}
+
+/* typed text: into the minibuffer, else into the cursor cell */
+static void
+type_text(const char *s, int n)
+{
+	if(n <= 0 || (unsigned char)s[0] < 0x20 || s[0] == 0x7f) return;
+	if(mini.kind) {
+		if(mb.mark_on && mb.mark != mb.caret) t_delete(&mb, mb.mark, mb.caret);
+		mb.mark_on = 0;
+		t_insert(&mb, s, (size_t)n);
+		text_changed(&mb);
+		return;
+	}
+	confirmed = confirm = 0;
+	begin_edit();
+	if(ed.mark_on && ed.mark != ed.caret) t_delete(&ed, ed.mark, ed.caret);
+	ed.mark_on = 0;
+	t_insert(&ed, s, (size_t)n);
+	text_changed(&ed);
+}
+
+static void
+on_key(XKeyEvent *e)
+{
+	char buf[64], kn[48], seq[160];
+	KeySym ks = NoSymbol;
+	Status st;
+	const Bind *b;
+	unsigned state = e->state;
+	int n;
+
+	if(xic) n = Xutf8LookupString(xic, e, buf, sizeof buf - 1, &ks, &st);
+	else n = XLookupString(e, buf, sizeof buf - 1, &ks, NULL);
+	buf[n > 0 ? n : 0] = 0;
+	/* Super is Meta, as in the user's emacs (x-super-keysym 'meta) */
+	if(state & Mod4Mask) state = (state & ~Mod4Mask) | Mod1Mask;
+	if(!key_name(ks, state, kn, sizeof kn)) {
+		if(n > 0 && !IsModifierKey(ks) && ks != XK_ISO_Level3_Shift) type_text(buf, n); /* an input method's text */
+		return;
+	}
+	message[0] = 0;
+	shift_sel = 0;
+	if(*pending && (!strcmp(kn, "C-g") || !strcmp(kn, "ESC"))) {
+		msg(&c_dim, "%s - quit", pending);
+		pending[0] = 0;
+		describing = 0;
+		return;
+	}
+	snprintf(seq, sizeof seq, "%s%s%s", pending, *pending ? " " : "", kn);
+	b = bind_find(seq);
+	if(!b) { /* S-<key> unbound: <key>, and the motion extends the selection (emacs's shift-select) */
+		char *s = strstr(seq, "S-"), alt[160];
+		if(s && (s == seq || s[-1] == ' ' || s[-1] == '-')) {
+			snprintf(alt, sizeof alt, "%.*s%s", (int)(s - seq), seq, s + 2);
+			if((b = bind_find(alt))) shift_sel = 1;
+		}
+	}
+	if(b) {
+		const Cmd *c = cmd_find(b->cmd);
+		pending[0] = 0;
+		if(describing) {
+			describing = 0;
+			if(c) msg(&c_accent, "%s runs %s: %s", seq, c->name, c->doc);
+			return;
+		}
+		snprintf(this_keys, sizeof this_keys, "%s", seq);
+		if(c) run_cmd(c);
+		return;
+	}
+	if(bind_prefix(seq)) {
+		snprintf(pending, sizeof pending, "%.60s", seq);
+		return;
+	}
+	if(*pending || describing) {
+		if(describing && !*pending && !(state & (ControlMask | Mod1Mask)))
+			msg(&c_accent, "%s is not a command: it types itself into the cell", seq);
+		else
+			msg(&c_dim, "%s is undefined", seq);
+		pending[0] = 0;
+		describing = 0;
+		return;
+	}
+	if(state & (ControlMask | Mod1Mask)) {
+		msg(&c_dim, "%s is undefined - F1 lists the keys, M-x the commands", seq);
+		return;
+	}
+	type_text(buf, n);
+}
+
+/* --------------------------------------------------------------- the icon */
+
+/* a neon grid sheet, drawn as veda draws its icons: a 24 unit design, a wide translucent
+ * halo, then the crisp core, tinted with the accent (INTERFACE.md) */
+static void
+icon_path(cairo_t *cr)
+{
+	/* a portrait sheet, 16 x 18, three columns and three rows */
+	cairo_rectangle(cr, 4, 3, 16, 18);
+	cairo_move_to(cr, 4 + 16 / 3.0, 3), cairo_line_to(cr, 4 + 16 / 3.0, 21);
+	cairo_move_to(cr, 4 + 32 / 3.0, 3), cairo_line_to(cr, 4 + 32 / 3.0, 21);
+	cairo_move_to(cr, 4, 9), cairo_line_to(cr, 20, 9);
+	cairo_move_to(cr, 4, 15), cairo_line_to(cr, 20, 15);
+}
+
+static void
+set_icon(void)
+{
+	static const int sizes[] = { 16, 32, 48, 64, 128 };
+	size_t total = 0, o = 0;
+	unsigned long *data;
+	for(size_t i = 0; i < LEN(sizes); i++) total += 2 + (size_t)(sizes[i] * sizes[i]);
+	data = xmalloc(total * sizeof *data);
+	for(size_t i = 0; i < LEN(sizes); i++) {
+		const int s = sizes[i];
+		cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, s, s);
+		cairo_t *cr = cairo_create(img);
+		unsigned char *px;
+		int stride;
+		cairo_scale(cr, s / 24.0, s / 24.0);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+		/* the halo as one group, so that where its strokes cross they do not add up */
+		cairo_push_group(cr);
+		icon_path(cr);
+		set_color(cr, &c_accent);
+		cairo_set_line_width(cr, 5.0);
+		cairo_stroke(cr);
+		cairo_pop_group_to_source(cr);
+		cairo_paint_with_alpha(cr, 0.22);
+		icon_path(cr);
+		set_color(cr, &c_accent);
+		cairo_set_line_width(cr, 1.8);
+		cairo_stroke(cr);
+		cairo_destroy(cr);
+		cairo_surface_flush(img);
+		px = cairo_image_surface_get_data(img);
+		stride = cairo_image_surface_get_stride(img);
+		data[o++] = (unsigned long)s, data[o++] = (unsigned long)s;
+		for(int y = 0; y < s; y++)
+			for(int x = 0; x < s; x++) {
+				uint32_t p = *(uint32_t *)(px + y * stride + x * 4), a = p >> 24, r, g, bl;
+				/* cairo is premultiplied, _NET_WM_ICON is not */
+				r = a ? ((p >> 16 & 0xff) * 255 + a / 2) / a : 0;
+				g = a ? ((p >> 8 & 0xff) * 255 + a / 2) / a : 0;
+				bl = a ? ((p & 0xff) * 255 + a / 2) / a : 0;
+				data[o++] = (unsigned long)a << 24 | (unsigned long)(r > 255 ? 255 : r) << 16 |
+					(unsigned long)(g > 255 ? 255 : g) << 8 | (bl > 255 ? 255 : bl);
+			}
+		cairo_surface_destroy(img);
+	}
+	XChangeProperty(dpy, win, a_net_icon, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)data, (int)total);
+	free(data);
 }
 
 /* --------------------------------------------------------------- x11 setup */
@@ -1449,8 +2789,10 @@ setup_font(void)
 	PangoFontDescription *fd = pango_font_description_from_string(font_name);
 	PangoFontMetrics *m;
 	PangoFontMap *fm = pango_cairo_font_map_get_default();
+	if(layout) g_object_unref(layout);
+	if(pctx) g_object_unref(pctx);
 	pctx = pango_font_map_create_context(fm);
-	pango_cairo_context_set_resolution(pctx, dpi);
+	pango_cairo_context_set_resolution(pctx, dpi * ui_scale);
 	{
 		cairo_font_options_t *fo = cairo_font_options_create();
 		cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_GRAY);
@@ -1475,8 +2817,12 @@ setup_font(void)
 	pad = round(line_h / 4);
 	row_h = line_h + pad;
 	bar_h = row_h + pad;
+	lw = fmax(1, round(dpi * ui_scale / 96));
 	rowhdr_w = round(char_w * 4 + 2 * pad);
-	for(int i = 0; i < COLS; i++) col_w[i] = round(char_w * 12 + 2 * pad);
+	for(int i = 0; i < COLS; i++) {  /* text scale keeps the widths a column was given */
+		if(col_u[i] <= 0) col_u[i] = 12 + 2 * pad / char_w;
+		col_w[i] = round(col_u[i] * char_w);
+	}
 }
 
 static void
@@ -1520,8 +2866,10 @@ setup_x(void)
 	a_text = XInternAtom(dpy, "TEXT", False);
 	a_prop = XInternAtom(dpy, "NEBU_CLIP", False);
 	a_net_name = XInternAtom(dpy, "_NET_WM_NAME", False);
+	a_net_icon = XInternAtom(dpy, "_NET_WM_ICON", False);
 	a_wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
 	XSetWMProtocols(dpy, win, &a_wm_delete, 1);
+	set_icon();
 
 	if(XSetLocaleModifiers("") && (xim = XOpenIM(dpy, NULL, NULL, NULL)))
 		xic = XCreateIC(xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
@@ -1538,74 +2886,13 @@ setup_x(void)
 /* ------------------------------------------------------------------ events */
 
 static void
-on_key(XKeyEvent *e)
-{
-	char buf[64];
-	KeySym ks = NoSymbol;
-	Status st;
-	int n, ctrl = e->state & ControlMask, shift = e->state & ShiftMask, alt = e->state & Mod1Mask;
-
-	if(xic) n = Xutf8LookupString(xic, e, buf, sizeof buf - 1, &ks, &st);
-	else n = XLookupString(e, buf, sizeof buf - 1, &ks, NULL);
-	buf[n > 0 ? n : 0] = 0;
-	if(ks == XK_Shift_L || ks == XK_Shift_R || ks == XK_Control_L || ks == XK_Control_R ||
-		ks == XK_Alt_L || ks == XK_Alt_R || ks == XK_Super_L || ks == XK_Super_R ||
-		ks == XK_ISO_Level3_Shift || ks == XK_Caps_Lock)
-		return;
-	message[0] = 0;
-	confirmed = confirm, confirm = 0;
-
-	if(prompt) { prompt_key(ks, buf, n, ctrl); return; }
-	if(ctrl) {
-		switch(ks) {
-		case XK_n: case XK_N: if(guard('n')) new_sheet(); return;
-		case XK_o: case XK_O: prompt_start('o'); return;
-		case XK_r: case XK_R: if(guard('r')) reload(); return;
-		case XK_g: case XK_G: prompt_start('g'); return;
-		case XK_s: case XK_S: if(shift) prompt_start('s'); else save(); return;
-		case XK_Up: case XK_KP_Up: jump(0, -1, shift); return;
-		case XK_Down: case XK_KP_Down: jump(0, 1, shift); return;
-		case XK_Left: case XK_KP_Left: jump(-1, 0, shift); return;
-		case XK_Right: case XK_KP_Right: jump(1, 0, shift); return;
-		case XK_q: case XK_Q: if(guard('q')) running = 0; return;
-		case XK_c: case XK_C: copy(shift); return;
-		case XK_x: case XK_X: copy(0); clear_selection(); return;
-		case XK_v: case XK_V: request_paste(); return;
-		case XK_a: case XK_A: select_all(); return;
-		case XK_slash: case XK_KP_Divide: open_parent(); return;
-		case XK_Return: case XK_KP_Enter: open_cursor(shift); return;
-		case XK_Home: set_cursor(0, 0); return;
-		case XK_End: { int w, h; used_bounds(&w, &h); set_cursor(w ? w - 1 : 0, h ? h - 1 : 0); } return;
-		}
-		return;
-	}
-	switch(ks) {
-	case XK_Up: case XK_KP_Up: move(0, -1, shift); return;
-	case XK_Down: case XK_KP_Down: move(0, 1, shift); return;
-	case XK_Left: case XK_KP_Left: move(-1, 0, shift); return;
-	case XK_Right: case XK_KP_Right: move(1, 0, shift); return;
-	case XK_Page_Up: case XK_KP_Page_Up: move(0, -visible_rows() + 1, shift); return;
-	case XK_Page_Down: case XK_KP_Page_Down: move(0, visible_rows() - 1, shift); return;
-	case XK_Home: case XK_KP_Home: move(-cx, 0, shift); return;
-	case XK_End: case XK_KP_End: move(COLS - 1 - cx, 0, shift); return;
-	case XK_Tab: move(1, 0, 0); return;
-	case XK_ISO_Left_Tab: move(-1, 0, 0); return;
-	case XK_Return: case XK_KP_Enter:
-		if(shift) inject();
-		else move(0, 1, 0);
-		return;
-	case XK_Escape: ax_ = cx, ay_ = cy; return;
-	case XK_BackSpace: erase(); return;
-	case XK_Delete: case XK_KP_Delete: clear_selection(); return;
-	}
-	if(n > 0 && !alt && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f)
-		insert_text(buf);
-}
-
-static void
 on_button(XButtonEvent *e)
 {
 	int c, r, b;
+	if((e->button == Button4 || e->button == Button5) && help_open && e->x >= grid_w()) {
+		help_scroll += e->button == Button4 ? -3 : 3;
+		return;
+	}
 	if(e->button == Button4 || e->button == Button5) {
 		int d = e->button == Button4 ? -3 : 3;
 		if(e->state & ShiftMask) scroll_by(d > 0 ? 1 : -1, 0);
@@ -1619,8 +2906,10 @@ on_button(XButtonEvent *e)
 	}
 	if(!hit(e->x, e->y, &c, &r)) return;
 	message[0] = 0;
+	editing = 0;
+	mark_on = 0;
 	if(e->button == Button3) {
-		if(c >= 0 && r >= 0) write_ref(c, r, SX, SY, EX, EY);
+		if(c >= 0 && r >= 0) { undo_grp++; write_ref(c, r, SX, SY, EX, EY); }
 		return;
 	}
 	if(e->button != Button1) return;
@@ -1638,13 +2927,14 @@ on_motion(XMotionEvent *e)
 	int c, r;
 	if(resizing >= 0) {
 		col_w[resizing] = fmax(char_w * 2 + 2 * pad, resize_w0 + e->x - resize_x0);
+		col_u[resizing] = col_w[resizing] / char_w;
 		return;
 	}
 	XDefineCursor(dpy, win, border_at(e->x, e->y) >= 0 ? cur_resize : cur_arrow);
 	if(!dragging || !(e->state & Button1Mask)) return;
 	if(e->y >= win_h - bar_h && scroll_y + visible_rows() - 1 < ROWS) scroll_by(0, 1);
 	if(e->y < grid_y() && scroll_y > 0 && dragging != 2) scroll_by(0, -1);
-	if(!hit(e->x, fmin(fmax(e->y, grid_y()), win_h - bar_h - 1), &c, &r) || r < 0) return;
+	if(!hit(fmin(e->x, grid_w() - 1), fmin(fmax(e->y, grid_y()), win_h - bar_h - 1), &c, &r) || r < 0) return;
 	if(c < 0) c = scroll_x;
 	if(dragging == 2) cx = c;
 	else if(dragging == 3) cy = r;
@@ -1661,6 +2951,15 @@ run(void)
 			draw();
 			redraw = 0;
 		}
+		/* a message goes away after 8 s: wait for the X connection only that long */
+		if(*message && !XPending(dpy)) {
+			struct pollfd p = { .fd = ConnectionNumber(dpy), .events = POLLIN };
+			double left = 8 - (now() - message_time);
+			if(left <= 0 || poll(&p, 1, (int)(left * 1000) + 10) == 0) {
+				redraw = 1;
+				continue;
+			}
+		}
 		XNextEvent(dpy, &ev);
 		if(XFilterEvent(&ev, None)) continue;
 		switch(ev.type) {
@@ -1672,8 +2971,16 @@ run(void)
 				redraw = 1;
 			}
 			continue;
-		case FocusIn: if(xic) XSetICFocus(xic); continue;
-		case FocusOut: if(xic) XUnsetICFocus(xic); continue;
+		case FocusIn:
+			if(ev.xfocus.detail == NotifyPointer) continue;
+			if(xic) XSetICFocus(xic);
+			focused = 1;
+			break;
+		case FocusOut:
+			if(ev.xfocus.detail == NotifyPointer) continue;
+			if(xic) XUnsetICFocus(xic);
+			focused = 0;
+			break;
 		case KeyPress: on_key(&ev.xkey); break;
 		case ButtonPress: on_button(&ev.xbutton); break;
 		case ButtonRelease: dragging = 0, resizing = -1; break;
@@ -1687,6 +2994,7 @@ run(void)
 		case ClientMessage:
 			if((Atom)ev.xclient.data.l[0] == a_wm_delete) {
 				confirmed = confirm, confirm = 0;
+				snprintf(this_keys, sizeof this_keys, "closing the window");
 				if(guard('q')) running = 0;
 			}
 			break;
@@ -1708,6 +3016,8 @@ cleanup(void)
 			free(memo[y][x].own);
 			memo[y][x].own = NULL;
 		}
+	free(undo_log.v), free(redo_log.v);
+	free(ed.s), free(mb.s);
 	free(clip);
 	clip = NULL;
 	if(!dpy) return;
@@ -1731,7 +3041,8 @@ usage(void)
 {
 	fputs("usage: nebu [-f font] [-p] [file.csv | file.tsv | directory]\n"
 	      "  -f font  pango font description (default \"" DEFAULT_FONT "\")\n"
-	      "  -p       print the evaluated sheet to stdout and exit\n", stderr);
+	      "  -p       print the evaluated sheet to stdout and exit\n"
+	      "keys are emacs's: F1 lists them, M-x runs any command\n", stderr);
 	exit(2);
 }
 

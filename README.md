@@ -71,43 +71,71 @@ Row2,3,4,B2:C2
 Res,B1:B2,C1:C2,B1:C2
 ```
 
-## Controls
+## Interface
 
-| key                     | action                                                   |
-|-------------------------|----------------------------------------------------------|
-| typing                  | append to the cursor cell                                |
-| `Backspace`             | delete the last character (or clear a multi-cell selection) |
-| `Delete`                | clear the selection                                      |
-| arrows, `PgUp`/`PgDn`, `Home`/`End` | move (hold `Shift` to extend the selection)  |
-| `Enter` / `Tab` / `Shift+Tab` | move down / right / left                           |
-| `Shift+Enter`           | write a reference to the rest of the selection into the cursor cell (select `B1:B5`, press it, and `B5` becomes `B1:B4`) |
-| `Esc`                   | collapse the selection to the cursor                     |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste, as tab-separated text through the X clipboard |
-| `Ctrl+Shift+C`          | copy the evaluated values instead of the formulas        |
-| `Ctrl+A`                | select all                                               |
-| `Ctrl+G`                | go to a cell (`B500`), range (`C10:D20`), row (`4000`) or column (`F`) |
-| `Ctrl+arrows`           | jump to the edge of the data block (`Shift` extends)     |
-| `Ctrl+Home` / `Ctrl+End` | jump to `A0` / the last used cell                       |
-| `Ctrl+S`                | save (written atomically)                                |
-| `Ctrl+Shift+S`          | save as: type a path (Tab completes)                     |
-| `Ctrl+O`                | open: type a file or directory path (Tab completes)      |
-| `Ctrl+R`                | reload from disk                                         |
-| `Ctrl+N`                | new empty sheet                                          |
-| `Ctrl+Enter`            | open the file or directory named in the cursor cell      |
-| `Ctrl+Shift+Enter`      | insert that file into the sheet at the cursor            |
-| `Ctrl+/`                | list the parent directory (browse, then `Ctrl+Enter`)    |
-| `Ctrl+Q`                | quit                                                     |
-| mouse 1                 | select, drag to extend, click a header to select a row or column |
-| mouse 1 on header edge  | resize a column                                          |
-| mouse 3                 | write a reference to the selection into the clicked cell |
-| wheel, `Shift`+wheel    | scroll                                                   |
+nebu shares one interface with [pinsel](https://github.com/haschka/pinsel),
+[veda](https://github.com/haschka/veda), [xfiles](https://github.com/haschka/xfiles) and
+[netglobe](https://github.com/haschka/global-network): black, white text and `#66ccff`, the
+colours of `~/.Xresources`, fvwm and emacs; DejaVu Sans Mono 8 at `Xft.dpi`, with every
+length derived from its line height; a top bar with the program's name (in the accent while
+the window has the keyboard, white when it does not, like fvwm's borders); a bottom bar
+that is the echo area and the minibuffer; emacs keys; and `M-x`, which runs any command by
+its name. `F1` lists the keys, `C-h k` says what a key does and `C-h f` what a command does.
 
-Go to, open and save as use a prompt in the bottom bar. `Enter` accepts,
-`Esc` cancels, `Ctrl+U` clears the line, and `~` means your home directory.
+## Keys
 
-If there are unsaved changes, actions that would discard them (quit, new,
-reload, open) only run when you press them a second time. Save as asks the same
-before it overwrites an existing file.
+The keys are emacs's. Meta is Alt or Super. Typing goes into the cursor cell. Once you are
+editing a cell, the text keys (`C-f`, `C-b`, `C-a`, `C-e`, `M-f`, `M-b`, `C-d`, `M-d`, `DEL`,
+`M-DEL`, `C-k`, `C-t`, `C-y`, and `C-SPC` with `C-w`/`M-w` on the region) work on its text.
+Otherwise the same keys work on the grid. A movement key ends the editing.
+
+| key | command | |
+|---|---|---|
+| `C-f` `C-b` / arrows | forward-char, backward-char / forward-cell, backward-cell | the caret in text, else one cell; arrows always move cells |
+| `C-n` `C-p`, `<down>` `<up>` | next-line, previous-line | one cell down / up |
+| `C-a` / `C-e` | move-beginning-of-line / move-end-of-line | the start/end of the text, else column `A` / the last filled cell of the row |
+| `<home>` / `<end>` | beginning-of-row / end-of-row | column `A` / `Z` |
+| `M-f` `M-b`, `M-}` `M-{`, `C-`arrows | forward-word, backward-word, … jump-… | a word in text, else jump to the edge of the data block |
+| `M-<` `M->`, `C-<home>` `C-<end>` | beginning-of-buffer, end-of-buffer | `A0` / the last used cell |
+| `C-v` `M-v`, `<next>` `<prior>` | scroll-up-command, scroll-down-command | a screen down / up |
+| `C-l` | recenter | |
+| `M-g g` | goto-cell | a cell (`B500`), range (`C10:D20`), row (`4000`) or column (`F`) |
+| `C-s` / `C-r` | isearch-forward / isearch-backward | search what the cells hold and show, as you type |
+| `S-`motion | | extends the selection (emacs's shift selection) |
+| `C-SPC` | set-mark-command | motion then extends the selection |
+| `C-x h` | mark-whole-buffer | select all |
+| `C-w` / `M-w` / `C-y` | kill-region / kill-ring-save / yank | cut / copy / paste, as tab-separated text through the X clipboard |
+| `C-c w` | copy-values | copy the evaluated values instead of the formulas |
+| `C-k` | kill-line | in text, to its end; in the grid, cut the row from the cursor to `Z` |
+| `C-d`, `<delete>` / `DEL` | delete-char / delete-backward-char | in the grid: clear the selection / delete the cell's last character |
+| `RET` / `TAB` / `<backtab>` | newline / next-cell / previous-cell | move down / right / left |
+| `S-RET`, `C-c r` | inject-reference | write a reference to the rest of the selection into the cursor cell (select `B1:B5`, press it, and `B5` becomes `B1:B4`) |
+| `C-/`, `C-_`, `C-x u` / `C-?`, `C-M-_` | undo / redo | |
+| `C-g`, `ESC` | keyboard-quit | leave a prefix, the minibuffer, the cell, the mark or the selection |
+| `C-x C-f` | find-file | open a file or directory |
+| `C-x C-s` / `C-x C-w` | save-buffer / write-file | save (atomically) / save under another name |
+| `C-c g`, `<f5>` | revert-buffer | read the file again |
+| `C-c n` | new-sheet | a new empty sheet |
+| `C-c o`, `C-RET` | open-cell-target | open the file or directory named in the cursor cell |
+| `C-c i`, `C-S-RET` | insert-file | insert that file into the sheet at the cursor |
+| `C-c u`, `C-c ^` | parent-directory | list the directory (browse, then `C-c o`) |
+| `C-x C-c` | quit | |
+| `<f1>`, `C-h b` | help | the keys, in a pane on the right |
+| `C-h k` / `C-h f` | describe-key / describe-function | |
+| `M-x` | execute-extended-command | any command by its name |
+| `C-x C-=` `C-x C--` `C-x C-0` | text-scale-increase, -decrease, -reset | |
+| mouse 1 | | select, drag to extend, click a header to select a row or column |
+| mouse 1 on header edge | | resize a column |
+| mouse 3 | | write a reference to the selection into the clicked cell |
+| wheel, `S-`wheel | | scroll |
+
+Find file, write file, go to, isearch and `M-x` use the minibuffer in the bottom bar, with
+the candidates listed above it: `TAB` completes, `C-n`/`C-p` choose, `RET` accepts,
+`C-g` quits, and `~` means your home directory.
+
+If there are unsaved changes, actions that would discard them (quit, new, revert, open)
+only run when you press them a second time. Write file asks the same before it overwrites
+an existing file.
 
 ## Differences from the original
 

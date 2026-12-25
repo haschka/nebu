@@ -52,6 +52,27 @@ Without an argument,
 opens
 .I untitled.csv
 in the current directory.
+.PP
+.B nebu
+shares one interface with
+.BR pinsel ,
+.BR veda ,
+.B xfiles
+and
+.BR netglobe :
+black, white text and the blue
+.BR #66ccff ,
+the colours of the fvwm, xterm and emacs setup they were made for;
+DejaVu Sans Mono 8 at the resolution of
+.BR Xft.dpi ,
+with every length derived from its line height;
+a top bar that starts with the program's name and a bottom bar that is the
+echo area and the minibuffer;
+emacs keys; and
+.BR M\-x ,
+which runs any command by its name.
+.B F1
+lists the keys.
 .SH OPTIONS
 .TP
 .BI \-f " font"
@@ -89,7 +110,11 @@ Print a usage summary and exit.
 The window has four parts, from top to bottom:
 .TP
 .B Top bar
-The current cell (for example
+Starts with the name
+.B nebu
+in a box: black on blue while the window has the keyboard, white on black
+when it does not, the way fvwm draws the active and the other borders.
+Then the current cell (for example
 .BR C5 )
 or the selected range (for example
 .BR B1:D4 ),
@@ -100,7 +125,9 @@ A yellow
 .B *
 after the path means there are unsaved changes.
 A directory listing shows the path in violet.
-The bar ends in a thin blue line.
+On the right: the size of the selection and the sum of its numbers, or the
+used area of the sheet.
+The bar ends in a thin line, blue with the keyboard and white without.
 .TP
 .B Column header
 The letters
@@ -122,16 +149,27 @@ If the cursor cell contains a formula, the range it reads is tinted yellow
 with a dashed yellow outline.
 .TP
 .B Bottom bar
-The raw content of the cursor cell, followed by a caret.
+The echo area and the minibuffer.
+It shows the raw content of the cursor cell, followed by a caret.
 For a formula this is the formula text, and its result is shown at the right
 as
 .BI "= " value .
 Messages such as
 .B saved 12 rows
-or warnings are shown on the right and disappear on the next key press.
-The bottom bar is also where the go to, open and save as prompts appear
+or warnings are shown on the right; they disappear on the next key press,
+or after 8 seconds.
+A prefix key that waits for the rest of its sequence is shown there in blue,
+as
+.BR C\-x\- .
+The bottom bar is also the minibuffer of find file, write file, go to,
+isearch and
+.B M\-x
 (see
-.BR PROMPTS ).
+.BR MINIBUFFER ).
+.TP
+.B Help pane
+.B F1
+opens a pane on the right that lists every key and the command it runs.
 .SH CELLS
 Each cell has one of three kinds of content.
 Which kind is decided again each time the cell is evaluated, from its text
@@ -352,12 +390,16 @@ and then apply
 .B /
 to that range.
 .SH EDITING
-.B nebu
-has no separate edit mode.
-Typing a character appends it to the cursor cell straight away, and the
-sheet is recalculated as you type.
+Typing a character starts editing the cursor cell: the character is added
+at the end, and the sheet is recalculated as you type.
+While a cell is edited, its outline is blue, and the text keys of emacs
+work on its text (see
+.BR "Changing cells" ).
+Any movement key, or
+.BR C\-g ,
+ends the editing.
 To replace a cell's content, press
-.B Delete
+.B C\-d
 first.
 .PP
 Input goes through the X input method, so dead keys, the Compose key and
@@ -375,99 +417,119 @@ With
 they move only the cursor, which extends the selection.
 Typing always goes into the cursor cell.
 .SH KEYS
+The keys are emacs's, written in its notation:
+.B C\-
+is Control,
+.B M\-
+is Meta (Alt, or Super, as with
+.B x\-super\-keysym
+set to
+.B meta
+in emacs) and
+.B S\-
+is Shift.
+.B C\-x C\-s
+means Control+x, then Control+s.
+Every key runs a named command; the command is given after the key.
+.B M\-x
+runs any of them by name.
 .SS Moving
 .TP 22
-.B Arrow keys
-Move by one cell.
+.BR C\-f ", " C\-b " (forward\-char, backward\-char)"
+Move the caret in the text being edited, else one cell right or left.
 .TP
-.B Shift+Arrow keys
-Extend the selection.
+.BR <right> ", " <left> " (forward\-cell, backward\-cell)"
+Move one cell, also while editing.
 .TP
-.B Ctrl+Arrow keys
+.BR C\-n ", " C\-p ", " <down> ", " <up> " (next\-line, previous\-line)"
+Move one cell down or up.
+.TP
+.BR C\-a ", " C\-e " (move\-beginning\-of\-line, move\-end\-of\-line)"
+The start or end of the text being edited; in the grid, column
+.B A
+or the last filled cell of the row.
+.TP
+.BR <home> ", " <end> " (beginning\-of\-row, end\-of\-row)"
+Go to column
+.B A
+or column
+.BR Z .
+.TP
+.BR M\-f ", " M\-b " (forward\-word, backward\-word)"
+A word in the text being edited; in the grid, jump right or left to the edge
+of the data.
+.TP
+.BR M\-} ", " M\-{ " (forward\-paragraph, backward\-paragraph)"
+Jump down or up to the edge of the data.
+.TP
+.BR C\-<right> ", " C\-<left> ", " C\-<down> ", " C\-<up> " (jump\-right ...)"
 Jump to the edge of the data.
 If the cursor cell and the next cell in that direction are both filled, jump
 to the last filled cell of that block.
 Otherwise jump to the next filled cell, or to the edge of the sheet if there
 is none.
-With
-.BR Shift ,
-the selection is extended instead.
 .TP
-.B Page Up, Page Down
-Move up or down by one screen.
-.TP
-.B Home, End
-Go to column
-.B A
-or column
-.B Z
-of the current row.
-.TP
-.B Ctrl+Home
+.BR M\-< ", " C\-<home> " (beginning\-of\-buffer)"
 Go to
 .BR A0 .
 .TP
-.B Ctrl+End
+.BR M\-> ", " C\-<end> " (end\-of\-buffer)"
 Go to the bottom-right corner of the used area.
 .TP
-.B Ctrl+G
+.BR C\-v ", " M\-v ", " <next> ", " <prior> " (scroll\-up\-command, scroll\-down\-command)"
+Move down or up by one screen; the help pane, when it is open.
+.TP
+.BR C\-l " (recenter)"
+Scroll so that the cursor is in the middle.
+.TP
+.BR "M\-g g" " (goto\-cell)"
 Go to a cell or range (see
-.BR PROMPTS ).
+.BR MINIBUFFER ).
 .TP
-.B Enter
-Move down.
+.BR C\-s ", " C\-r " (isearch\-forward, isearch\-backward)"
+Search incrementally, in reading order, for text in what the cells hold or
+show, case ignored.
+Typing extends the search,
+.B C\-s
+and
+.B C\-r
+go to the next and previous match,
+.B RET
+stays at the match and
+.B C\-g
+goes back to where the search started.
+.SS Selection and clipboard
+The selection is a rectangle between an
+.I anchor
+and the
+.IR cursor .
+Movement keys move both, so a single cell is selected; with
+.B S\-
+they move only the cursor, which extends the selection.
+.TP 22
+.BR C\-SPC ", " C\-@ " (set\-mark\-command)"
+Set the mark: the following movement extends the selection, until
+.BR C\-g .
+In text, set the mark of the region.
 .TP
-.B Tab, Shift+Tab
-Move right, left.
-.TP
-.B Escape
-Shrink the selection to the cursor cell.
-.TP
-.B Ctrl+A
+.BR "C\-x h" " (mark\-whole\-buffer)"
 Select the whole sheet; the cursor goes to
 .BR A0 .
-.SS Changing cells
-.TP 22
-.I characters
-Append to the cursor cell.
 .TP
-.B Backspace
-Delete the last character of the cursor cell.
-If more than one cell is selected, clear the selection instead.
+.BR C\-w " (kill\-region)"
+Cut: copy the selection, then clear it.
+In text, cut the region.
 .TP
-.B Delete
-Clear every selected cell.
-.TP
-.B Shift+Enter
-Write a formula for the rest of the selection into the cursor cell.
-If the selection spans several rows, the cursor's row is left out.
-If it is a single row, the cursor's column is left out.
-For example, select
-.B B1:B5
-from top to bottom, so the cursor ends on
-.BR B5 ,
-and press
-.BR Shift+Enter :
-.B B5
-becomes
-.BR B1:B4 ,
-the sum of the cells above it.
-This works the same way to the left and right.
-Add an operator by typing it straight afterwards.
-.SS Clipboard
-.TP 22
-.B Ctrl+C
+.BR M\-w " (kill\-ring\-save)"
 Copy the selection to the X CLIPBOARD as tab-separated text, with formulas as
 written.
 Empty rows and columns past the used area are not copied.
+In text, copy the region.
 .TP
-.B Ctrl+Shift+C
+.BR "C\-c w" " (copy\-values)"
 Copy the evaluated values instead of the formulas.
 .TP
-.B Ctrl+X
-Copy the selection, then clear it.
-.TP
-.B Ctrl+V
+.BR C\-y " (yank)"
 Paste the CLIPBOARD at the top-left cell of the selection.
 The text is split into cells at tabs and newlines, with the same quoting
 rules as
@@ -476,22 +538,75 @@ files, so tables copied from other spreadsheets keep their layout.
 Empty fields clear the cells they land on.
 Afterwards the pasted area is selected.
 Fields that do not fit in the grid are dropped, and a message says how many.
+In text, the clipboard is inserted at the caret as one line.
+.TP
+.BR C\-g ", " ESC " (keyboard\-quit)"
+Leave a prefix key, the minibuffer, the editing of a cell, the mark, or
+shrink the selection to the cursor cell.
+.SS Changing cells
+.TP 22
+.I characters
+Insert at the caret of the cursor cell (at its end, when editing starts).
+.TP
+.BR DEL " (delete\-backward\-char)"
+Delete the character before the caret.
+If more than one cell is selected, clear the selection instead.
+.TP
+.BR C\-d ", " <delete> " (delete\-char)"
+Delete the character after the caret; in the grid, clear every selected
+cell.
+.TP
+.BR M\-d ", " M\-DEL " (kill\-word, backward\-kill\-word)"
+Kill the word after or before the caret.
+.TP
+.BR C\-k " (kill\-line)"
+Kill the text from the caret to its end; in the grid, cut the row from the
+cursor to column
+.BR Z .
+.TP
+.BR C\-t " (transpose\-chars)"
+Swap the two characters at the caret.
+.TP
+.BR RET ", " TAB ", " <backtab> " (newline, next\-cell, previous\-cell)"
+Move down, right, left.
+.TP
+.BR S\-RET ", " "C\-c r" " (inject\-reference)"
+Write a formula for the rest of the selection into the cursor cell.
+If the selection spans several rows, the cursor's row is left out.
+If it is a single row, the cursor's column is left out.
+For example, select
+.B B1:B5
+from top to bottom, so the cursor ends on
+.BR B5 ,
+and press
+.BR S\-RET :
+.B B5
+becomes
+.BR B1:B4 ,
+the sum of the cells above it.
+This works the same way to the left and right.
+Add an operator by typing it straight afterwards.
+.TP
+.BR C\-/ ", " C\-_ ", " "C\-x u" " (undo)"
+Undo the last change: a command, or the typing in one cell.
+.TP
+.BR C\-? ", " C\-M\-_ " (redo)"
+Redo what undo undid.
 .SS Files
 .TP 22
-.B Ctrl+S
-Save to the current file.
-.TP
-.B Ctrl+Shift+S
-Save as: ask for a new path, save there, and continue working on the new
-file.
-.TP
-.B Ctrl+O
+.BR "C\-x C\-f" " (find\-file)"
 Open: ask for a file or directory path.
 .TP
-.B Ctrl+R
-Reload the current file from disk, discarding changes.
+.BR "C\-x C\-s" " (save\-buffer)"
+Save to the current file.
 .TP
-.B Ctrl+N
+.BR "C\-x C\-w" " (write\-file)"
+Ask for a new path, save there, and continue working on the new file.
+.TP
+.BR "C\-c g" ", " <f5> " (revert\-buffer)"
+Read the current file again from disk, discarding changes.
+.TP
+.BR "C\-c n" " (new\-sheet)"
 Start a new empty sheet in the directory of the current file.
 It is named
 .IR untitled.csv ,
@@ -500,29 +615,37 @@ or
 .IR untitled\-2.csv ,
 and so on if that name is taken, so saving never overwrites an existing file.
 .TP
-.B Ctrl+Enter
+.BR "C\-c o" ", " C\-RET " (open\-cell\-target)"
 Open the file or directory named by the value of the cursor cell.
 .TP
-.B Ctrl+Shift+Enter
+.BR "C\-c i" ", " C\-S\-RET " (insert\-file)"
 Insert the file named by the cursor cell into the sheet at the cursor,
 overwriting the cells it covers.
 .TP
-.B Ctrl+/
+.BR "C\-c u" ", " "C\-c ^" " (parent\-directory)"
 List the directory that holds the current file, or the parent directory if a
 directory is shown.
-On keyboards where
-.B /
-needs
-.BR Shift ,
-press
-.B Ctrl+Shift
-and that key.
-The
-.B /
-key on the keypad also works.
 .TP
-.B Ctrl+Q
+.BR "C\-x C\-c" " (quit)"
 Quit.
+.SS Help and view
+.TP 22
+.BR <f1> ", " "C\-h b" ", " "C\-h ?" " (help)"
+Show or hide the help pane with every key.
+.TP
+.BR "C\-h k" " (describe\-key)"
+Say which command the next key runs, and what it does.
+.TP
+.BR "C\-h f" " (describe\-function)"
+Ask for a command and say what it does and which keys run it.
+.TP
+.BR M\-x " (execute\-extended\-command)"
+Run any command by name.
+.TP
+.BR "C\-x C\-=" ", " "C\-x C\-\-" ", " "C\-x C\-0" " (text\-scale\-increase, \-decrease, \-reset)"
+Make the whole interface larger, smaller, or the size
+.B Xft.dpi
+gives it.
 .SH MOUSE
 .TP 22
 .B Left click
@@ -532,7 +655,7 @@ Select a cell.
 Select a range.
 Dragging past the top or bottom edge scrolls the sheet.
 .TP
-.B Shift+Left click
+.B S\-Left click
 Extend the selection to the clicked cell.
 .TP
 .B Left click on a header
@@ -556,39 +679,38 @@ Clicking inside the selection is refused, because the formula would
 reference itself.
 .TP
 .B Wheel
-Scroll three rows.
+Scroll three rows, or the help pane under the pointer.
 .TP
-.B Shift+Wheel, horizontal wheel
+.B S\-Wheel, horizontal wheel
 Scroll one column.
-.SH PROMPTS
-.BR Ctrl+G ,
-.B Ctrl+O
+.SH MINIBUFFER
+Find file, write file, go to, isearch,
+.B M\-x
 and
-.B Ctrl+Shift+S
-open a one-line prompt in the bottom bar, labelled
-.BR "go to" ,
-.B open
-or
-.BR "save as" .
+.B C\-h f
+ask in the bottom bar, after a blue label such as
+.BR "find file" .
+The candidates are listed above it, the chosen one highlighted, with the keys
+of a command or the size of a file on the right.
 .TP 14
-.B Enter
-Accept.
+.B RET
+Accept; a chosen directory is entered instead.
 .TP
-.B Escape
+.BR C\-g ", " ESC
 Cancel.
 .TP
-.B Backspace
-Delete the last character.
+.B TAB
+Complete as far as all candidates agree, or take the chosen one.
 .TP
-.B Ctrl+U
-Clear the line.
+.BR C\-n ", " C\-p ", " <down> ", " <up>
+Choose a candidate.
 .TP
-.B Tab
-Complete the file name, in the open and save as prompts only.
-The name is completed as far as all matches agree.
-A directory that is the only match gets a trailing
-.BR / .
-If several files match, they are listed on the right.
+.I text keys
+.BR C\-a ", " C\-e ", " C\-f ", " C\-b ", " M\-f ", " M\-b ,
+.BR DEL ", " C\-d ", " M\-DEL ", " M\-d ", " C\-k ", " C\-y
+edit the line.
+.PP
+File names are completed in the find file and write file prompts.
 Hidden files are offered only if you have typed the leading dot.
 .SS Go to
 Accepts
@@ -606,19 +728,19 @@ a row number, keeping the current column;
 a column letter, keeping the current row.
 .PP
 Letters may be lowercase.
-.SS Open
+.SS Find file
 The prompt starts with the current directory.
 A path may be absolute, start with
 .B \(ti/
 for the home directory, or be relative to the directory of the current file.
 Opening a directory shows its listing.
 A path that does not exist gives an empty sheet with that name.
-.SS Save as
+.SS Write file
 The prompt starts with the current file's path, so often you only need to
 change the name.
 If the target file exists and is not the current file, a warning appears, and
 pressing
-.B Enter
+.B RET
 a second time overwrites it.
 Choosing a directory as the target is refused.
 If the save fails, the sheet stays attached to the old path.
@@ -626,21 +748,22 @@ If the save fails, the sheet stays attached to the old path.
 If the sheet has unsaved changes, actions that would throw them away do not
 run on the first try.
 These are quitting
-.RB ( Ctrl+Q
+.RB ( "C\-x C\-c"
 or closing the window),
-.BR Ctrl+N ,
-.BR Ctrl+R ,
-.BR Ctrl+Enter ,
-.B Ctrl+/
+.BR "C\-c n" ,
+.BR "C\-c g" ,
+.BR "C\-c o" ,
+.B "C\-c u"
 and accepting the
-.B open
+.B find file
 prompt.
-Instead, a yellow warning appears in the bottom bar, and repeating the same
-action straight away goes ahead.
+Instead, a yellow warning appears in the bottom bar, such as
+.BR "modified \- C\-x C\-c again quits" ,
+and repeating the same command straight away goes ahead.
 In the prompt, that means pressing
-.B Enter
+.B RET
 again.
-Any other key cancels it.
+Any other command cancels it.
 .SH BROWSING DIRECTORIES
 When a directory is opened, its entries are listed as a sheet.
 .B A0
@@ -655,14 +778,14 @@ Column
 holds each file's size in bytes, so the sizes can be added up with a formula.
 .PP
 Move to an entry and press
-.B Ctrl+Enter
+.B C\-c o
 to open it.
-.B Ctrl+S
+.B C\-x C\-s
 refuses to save a listing back to the directory, but
-.B Ctrl+Shift+S
+.B C\-x C\-w
 can save it as a CSV file.
 .PP
-.B Ctrl+Enter
+.B C\-c o
 uses the
 .I value
 of the cursor cell as the path.
@@ -893,9 +1016,9 @@ Rows
 .IP \(bu
 A chain of formulas that depend on each other can be at most 20000 long.
 .IP \(bu
-There is no undo.
+Undo covers changes of cells only, and loading a file forgets it.
 To get back to the last saved state, use
-.B Ctrl+R
+.B C\-c g
 and press it twice.
 .IP \(bu
 Column widths and the cursor position are not stored in the file.
